@@ -1,0 +1,12 @@
+_BASE_: "SemiETS_0.5s_tile_aware_supervised.yaml"
+
+# Matched duration-only continuation of the verified supervised-only 6k run.
+# Launch with --resume to retain model, EMA teacher, optimizer and scheduler.
+MODEL:
+  WEIGHTS: "output/R50/hiertext/Supervised/sup_0.5_tile_aware_seed42_6k_20261121/model_final.pth"
+
+SOLVER:
+  MAX_ITER: 20001
+  CHECKPOINT_PERIOD: 1000
+
+OUTPUT_DIR: "output/R50/hiertext/Supervised/sup_0.5_tile_aware_seed42_20k_cont_from6k_20261121"

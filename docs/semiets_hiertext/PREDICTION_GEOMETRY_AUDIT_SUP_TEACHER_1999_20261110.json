@@ -1,0 +1,322 @@
+{
+  "all_coordinates_finite": true,
+  "continuity_reassignment": {
+    "cross_sections_total": 3289075,
+    "detections_with_any_swapped_cross_section": 56,
+    "swapped_cross_sections": 521
+  },
+  "coordinate_shape": [
+    131563,
+    50,
+    2
+  ],
+  "examples": {
+    "invalid_after_continuity": [
+      {
+        "image_id": 1,
+        "rec": "Dar",
+        "record_index": 91,
+        "score": 0.7853794693946838
+      },
+      {
+        "image_id": 1,
+        "rec": "1",
+        "record_index": 100,
+        "score": 0.8857530951499939
+      },
+      {
+        "image_id": 1,
+        "rec": "3",
+        "record_index": 113,
+        "score": 0.7661734223365784
+      },
+      {
+        "image_id": 2,
+        "rec": "mny",
+        "record_index": 156,
+        "score": 0.7490946054458618
+      },
+      {
+        "image_id": 2,
+        "rec": "7",
+        "record_index": 160,
+        "score": 0.598362147808075
+      },
+      {
+        "image_id": 2,
+        "rec": "a",
+        "record_index": 161,
+        "score": 0.4744732975959778
+      },
+      {
+        "image_id": 2,
+        "rec": "2",
+        "record_index": 168,
+        "score": 0.49512559175491333
+      },
+      {
+        "image_id": 2,
+        "rec": "w",
+        "record_index": 169,
+        "score": 0.4599648416042328
+      },
+      {
+        "image_id": 2,
+        "rec": "Y",
+        "record_index": 171,
+        "score": 0.5160979628562927
+      },
+      {
+        "image_id": 2,
+        "rec": "",
+        "record_index": 173,
+        "score": 0.45810869336128235
+      }
+    ],
+    "invalid_float_valid_after_continuity": [
+      {
+        "image_id": 57,
+        "rec": "te",
+        "record_index": 4448,
+        "score": 0.8729870915412903
+      }
+    ],
+    "raw_invalid": [
+      {
+        "image_id": 1,
+        "rec": "Dar",
+        "record_index": 91,
+        "score": 0.7853794693946838
+      },
+      {
+        "image_id": 1,
+        "rec": "1",
+        "record_index": 100,
+        "score": 0.8857530951499939
+      },
+      {
+        "image_id": 1,
+        "rec": "3",
+        "record_index": 113,
+        "score": 0.7661734223365784
+      },
+      {
+        "image_id": 2,
+        "rec": "mny",
+        "record_index": 156,
+        "score": 0.7490946054458618
+      },
+      {
+        "image_id": 2,
+        "rec": "7",
+        "record_index": 160,
+        "score": 0.598362147808075
+      },
+      {
+        "image_id": 2,
+        "rec": "a",
+        "record_index": 161,
+        "score": 0.4744732975959778
+      },
+      {
+        "image_id": 2,
+        "rec": "2",
+        "record_index": 168,
+        "score": 0.49512559175491333
+      },
+      {
+        "image_id": 2,
+        "rec": "w",
+        "record_index": 169,
+        "score": 0.4599648416042328
+      },
+      {
+        "image_id": 2,
+        "rec": "Y",
+        "record_index": 171,
+        "score": 0.5160979628562927
+      },
+      {
+        "image_id": 2,
+        "rec": "",
+        "record_index": 173,
+        "score": 0.45810869336128235
+      }
+    ],
+    "valid_float_invalid_after_truncation": [
+      {
+        "image_id": 0,
+        "rec": "of",
+        "record_index": 67,
+        "score": 0.5733384490013123
+      },
+      {
+        "image_id": 1,
+        "rec": "0",
+        "record_index": 116,
+        "score": 0.5736331343650818
+      },
+      {
+        "image_id": 2,
+        "rec": "Uu",
+        "record_index": 138,
+        "score": 0.8866499662399292
+      },
+      {
+        "image_id": 2,
+        "rec": "Le",
+        "record_index": 140,
+        "score": 0.8237892389297485
+      },
+      {
+        "image_id": 2,
+        "rec": "Coe",
+        "record_index": 149,
+        "score": 0.8325636386871338
+      },
+      {
+        "image_id": 2,
+        "rec": "96",
+        "record_index": 157,
+        "score": 0.4821240305900574
+      },
+      {
+        "image_id": 2,
+        "rec": "e",
+        "record_index": 179,
+        "score": 0.4606032073497772
+      },
+      {
+        "image_id": 2,
+        "rec": "J",
+        "record_index": 184,
+        "score": 0.5615803599357605
+      },
+      {
+        "image_id": 2,
+        "rec": "1",
+        "record_index": 186,
+        "score": 0.5674356818199158
+      },
+      {
+        "image_id": 2,
+        "rec": "a",
+        "record_index": 197,
+        "score": 0.442185640335083
+      }
+    ]
+  },
+  "images_selected": 1724,
+  "point_count_distribution": {
+    "50": 131563
+  },
+  "predictions": "output/R50/hiertext/analysis/sup_teacher_1999/inference/text_results.json",
+  "raw_invalid_repairs": {
+    "buffer_zero": {
+      "geometry_type_ids": {
+        "3": 16494,
+        "6": 6164
+      },
+      "geometry_types": {
+        "MultiPolygon": 6164,
+        "Polygon": 16494
+      },
+      "nonempty": 22658,
+      "raw_type_id_count": 22658,
+      "valid": 22658
+    },
+    "input_invalid": 22658,
+    "make_valid": {
+      "geometry_type_ids": {
+        "3": 4177,
+        "6": 18481
+      },
+      "geometry_types": {
+        "MultiPolygon": 18481,
+        "Polygon": 4177
+      },
+      "nonempty": 22658,
+      "raw_type_id_count": 22658,
+      "valid": 22658
+    }
+  },
+  "records_selected": 131563,
+  "records_total": 131563,
+  "score_threshold_strictly_greater_than": 0.1,
+  "strategies": {
+    "continuity_reassignment_float": {
+      "empty": 0,
+      "invalid": 22658,
+      "invalid_reasons": {
+        "Self-intersection": 22658
+      },
+      "valid": 108905,
+      "zero_area": 0
+    },
+    "continuity_reassignment_int_truncation": {
+      "empty": 0,
+      "invalid": 31107,
+      "invalid_reasons": {
+        "Ring Self-intersection": 16730,
+        "Self-intersection": 14377
+      },
+      "valid": 100456,
+      "zero_area": 6
+    },
+    "evaluator_int_truncation": {
+      "empty": 0,
+      "invalid": 31107,
+      "invalid_reasons": {
+        "Ring Self-intersection": 16723,
+        "Self-intersection": 14384
+      },
+      "valid": 100456,
+      "zero_area": 6
+    },
+    "nearest_integer_rounding": {
+      "empty": 0,
+      "invalid": 31224,
+      "invalid_reasons": {
+        "Ring Self-intersection": 16878,
+        "Self-intersection": 14346
+      },
+      "valid": 100339,
+      "zero_area": 13
+    },
+    "raw_float": {
+      "empty": 0,
+      "invalid": 22658,
+      "invalid_reasons": {
+        "Self-intersection": 22658
+      },
+      "valid": 108905,
+      "zero_area": 0
+    }
+  },
+  "transitions": {
+    "continuity_float_to_continuity_int_truncation": {
+      "invalid_to_invalid": 20385,
+      "invalid_to_valid": 2273,
+      "valid_to_invalid": 10722,
+      "valid_to_valid": 98183
+    },
+    "raw_float_to_continuity_reassignment_float": {
+      "invalid_to_invalid": 22657,
+      "invalid_to_valid": 1,
+      "valid_to_invalid": 1,
+      "valid_to_valid": 108904
+    },
+    "raw_float_to_evaluator_int_truncation": {
+      "invalid_to_invalid": 20385,
+      "invalid_to_valid": 2273,
+      "valid_to_invalid": 10722,
+      "valid_to_valid": 98183
+    },
+    "raw_float_to_nearest_integer_rounding": {
+      "invalid_to_invalid": 20462,
+      "invalid_to_valid": 2196,
+      "valid_to_invalid": 10762,
+      "valid_to_valid": 98143
+    }
+  }
+}

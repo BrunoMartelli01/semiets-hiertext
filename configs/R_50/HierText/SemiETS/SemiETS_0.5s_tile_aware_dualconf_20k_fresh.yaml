@@ -1,0 +1,39 @@
+_BASE_: "SemiETS_0.5s_tile_aware_td06.yaml"
+
+# Fresh HierText run from the original text-spotting pretrain.  Detection and
+# recognition pseudo-targets are weighted independently in both O2M and O2O
+# phases; lower-confidence text is admitted softly instead of being discarded.
+MODEL:
+  WEIGHTS: "output/R50/150k_tt/pretrain/model_ts_96_final.pth"
+  TRANSFORMER:
+    LOSS:
+      HARD_MINING_MAX: 2.0
+
+SSL:
+  PSEUDO_LABEL_INITIAL_SCORE_THR: 0.6
+  PSEUDO_LABEL_FINAL_SCORE_THR: 0.5
+  SKIP_EMPTY_PSEUDO_BATCH: True
+
+  PSEUDO_CONFIDENCE_WEIGHTING: True
+  PSEUDO_CONFIDENCE_WEIGHT_MIN: 0.5
+  PSEUDO_CONFIDENCE_FULL_SCORE: 0.9
+
+  PSEUDO_RECOGNITION_CONFIDENCE_WEIGHTING: True
+  PSEUDO_RECOGNITION_CONFIDENCE_WEIGHT_MIN: 0.25
+  PSEUDO_RECOGNITION_CONFIDENCE_FULL_SCORE: 0.9
+
+  # Unmatched teacher queries are uncertain negatives on dense HierText tiles.
+  # Retain a small background term without letting ~95 unmatched queries
+  # dominate the few accepted positives.
+  PSEUDO_NO_OBJECT_WEIGHT: 0.05
+  UNSUP_WEIGHT_START: 0.0
+  UNSUP_WEIGHT: 0.5
+  UNSUP_WEIGHT_RAMP_ITERS: 2000
+  WARM_UP: 1000
+  STAGE_WARM_UP: 5000
+
+SOLVER:
+  MAX_ITER: 20001
+  CHECKPOINT_PERIOD: 1000
+
+OUTPUT_DIR: "output/R50/hiertext/Finetune/semi_0.5s/tile_aware_dualconf_seed42_20k_fresh_20261124"

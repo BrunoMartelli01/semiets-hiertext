@@ -1,0 +1,13 @@
+_BASE_: "SemiETS_0.5s_tile_aware.yaml"
+
+# Duration-only continuation of the verified 6k tile-aware run.  Launch with
+# --resume and the new output directory's last_checkpoint marker so that model,
+# EMA teacher, optimizer and scheduler all continue from iteration 6000.
+MODEL:
+  WEIGHTS: "output/R50/hiertext/Finetune/semi_0.5s/tile_aware_seed42_6k_20261118/model_final.pth"
+
+SOLVER:
+  MAX_ITER: 20001
+  CHECKPOINT_PERIOD: 1000
+
+OUTPUT_DIR: "output/R50/hiertext/Finetune/semi_0.5s/tile_aware_seed42_20k_cont_from6k_20261121"

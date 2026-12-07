@@ -1,0 +1,15 @@
+_BASE_: "SemiETS_0.5s_geometry_safe.yaml"
+
+# Formulazione HierText completa. Mantiene la schedule da 15k del protocollo
+# recuperato e applica le correzioni di integrazione dataset/geometria; non e'
+# un run breve di diagnosi.
+SOLVER:
+  MAX_ITER: 15000
+  CHECKPOINT_PERIOD: 1000
+
+# La validazione viene eseguita esplicitamente sui checkpoint teacher con GT e
+# output separati, evitando di rallentare o mescolare il training.
+TEST:
+  EVAL_PERIOD: 0
+
+OUTPUT_DIR: "output/R50/hiertext/Finetune/semi_0.5s/hiertext_production_seed42_15k_20261113"

@@ -1,0 +1,9 @@
+_BASE_: "SemiETS_0.5s_tile_aware_dualconf_20k_fresh.yaml"
+
+# Scientifically clean retry from iteration 0.  The model/data/loss protocol is
+# unchanged; only inactive CUDA allocator blocks are released once immediately
+# before the first SSL/O2M step.
+SSL:
+  CLEAR_CUDA_CACHE_AT_WARMUP: True
+
+OUTPUT_DIR: "output/R50/hiertext/Finetune/semi_0.5s/tile_aware_dualconf_seed42_20k_fresh_clean_20261124"

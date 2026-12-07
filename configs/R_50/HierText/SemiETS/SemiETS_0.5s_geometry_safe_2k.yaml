@@ -1,0 +1,15 @@
+_BASE_: "SemiETS_0.5s_geometry_safe.yaml"
+
+# Run diagnostico breve gia' completato. MAX_ITER=2001 produce il checkpoint
+# periodico model_0001999.pth, direttamente confrontabile con i run storici
+# dopo 2.000 aggiornamenti; non e' il protocollo completo.
+SOLVER:
+  MAX_ITER: 2001
+  CHECKPOINT_PERIOD: 1000
+
+# La valutazione viene eseguita separatamente sul teacher @1999, con output e
+# log dedicati. Evita di mescolare metriche intermedie al training.
+TEST:
+  EVAL_PERIOD: 0
+
+OUTPUT_DIR: "output/R50/hiertext/Finetune/semi_0.5s/geometry_safe_seed42_2k_20261113"

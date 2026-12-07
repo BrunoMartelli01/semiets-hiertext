@@ -1,0 +1,10 @@
+_BASE_: "SemiETS_0.5s_tile_aware_dualconf_20k_fresh.yaml"
+
+# Clean, memory-safe formulation: the supervised and SSL gradients are
+# accumulated through two backwards before one optimizer step.  No loss,
+# batch, dataset, resolution or schedule parameter is changed.
+SSL:
+  CLEAR_CUDA_CACHE_AT_WARMUP: True
+  SPLIT_BACKWARD: True
+
+OUTPUT_DIR: "output/R50/hiertext/Finetune/semi_0.5s/tile_aware_dualconf_seed42_20k_fresh_split_20261124"

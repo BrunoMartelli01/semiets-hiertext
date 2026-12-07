@@ -1,0 +1,10 @@
+_BASE_: "SemiETS_0.5s_tile_aware.yaml"
+
+# Single pseudo-precision candidate selected by the 2026-11-22 audit.
+# Keep T_R and the complete tiled formulation fixed; raise only T_D so that
+# low/mid-confidence detections do not supervise class/centerline/matching.
+SSL:
+  PSEUDO_LABEL_INITIAL_SCORE_THR: 0.6
+  PSEUDO_LABEL_FINAL_SCORE_THR: 0.7
+
+OUTPUT_DIR: "output/R50/hiertext/Finetune/semi_0.5s/tile_aware_td06_seed42_6k_20261122"

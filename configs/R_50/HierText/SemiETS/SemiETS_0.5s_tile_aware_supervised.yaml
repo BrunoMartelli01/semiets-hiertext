@@ -1,0 +1,13 @@
+_BASE_: "SemiETS_0.5s_tile_aware.yaml"
+
+# Supervised-only control for the tile-aware SemiETS run.  Keep the complete
+# teacher/student wrapper so that architecture, initialization, labeled batch
+# (one tile/iteration), augmentations and EMA teacher are identical.  Moving
+# WARM_UP beyond MAX_ITER prevents every unlabeled forward/loss.
+SSL:
+  WARM_UP: 100000
+  UNSUP_WEIGHT_START: 0.0
+  UNSUP_WEIGHT: 0.0
+  INFERENCE_ON: "teacher"
+
+OUTPUT_DIR: "output/R50/hiertext/Supervised/sup_0.5_tile_aware_seed42_6k_20261121"

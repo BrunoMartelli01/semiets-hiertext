@@ -1,0 +1,14 @@
+_BASE_: "SemiETS_0.5s_recovered.yaml"
+
+# Nuovo protocollo di training, separato dagli esperimenti storici. Mantiene
+# 100 query per compatibilità con il pretrain/checkpoint: l'elevata densità di
+# HierText resta un limite noto e richiederà tiling o query aggiuntive.
+DATASETS:
+  TRAIN: ("hiertext_train_0.5_label", "hiertext_train_0.5_v2_unlabel")
+
+SSL:
+  # Conserva classe, testo e centrolinea delle pseudo-istanze; esclude soltanto
+  # la loss della boundary quando il poligono raw e' auto-intersecante o
+  # degenere. Il matching non usa la boundary con USE_DYNAMIC_K=False.
+  FILTER_INVALID_PSEUDO_GEOMETRY: False
+  MASK_INVALID_PSEUDO_BOUNDARY_LOSS: True

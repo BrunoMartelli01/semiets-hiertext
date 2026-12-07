@@ -1,0 +1,12 @@
+_BASE_: "SemiETS_0.5s_tile_aware_td06.yaml"
+
+# Continue the exact 6k T_D=0.6 state, including EMA teacher, optimizer and
+# scheduler.  The separate output preserves the 6k evaluation and artifacts.
+MODEL:
+  WEIGHTS: "output/R50/hiertext/Finetune/semi_0.5s/tile_aware_td06_seed42_6k_20261122/model_final.pth"
+
+SOLVER:
+  MAX_ITER: 20001
+  CHECKPOINT_PERIOD: 1000
+
+OUTPUT_DIR: "output/R50/hiertext/Finetune/semi_0.5s/tile_aware_td06_seed42_20k_cont_from6k_20261122"

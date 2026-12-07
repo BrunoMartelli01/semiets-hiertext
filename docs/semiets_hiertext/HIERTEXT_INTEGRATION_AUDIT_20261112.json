@@ -1,0 +1,129 @@
+{
+  "dataset_audit": {
+    "annotations": 4082,
+    "dataset": "datasets/hiertext/train_96voc_0.5_labeled.json",
+    "images": 41,
+    "instances_per_image": {
+      "max": 330.0,
+      "mean": 99.5609756097561,
+      "median": 70.0,
+      "min": 32.0,
+      "p01": 32.8,
+      "p05": 36.0,
+      "p95": 299.0,
+      "p99": 328.8
+    },
+    "loader_boundary": {
+      "bad_bezier_length": 0,
+      "exact_bbox_fallbacks": 0,
+      "invalid": 0,
+      "num_points": 25,
+      "outside_image": 0,
+      "valid": 4082
+    },
+    "query_coverage": {
+      "100": {
+        "covered": 2951,
+        "excluded": 1131,
+        "fraction": 0.7229299363057324,
+        "images_over_capacity": 12
+      },
+      "150": {
+        "covered": 3436,
+        "excluded": 646,
+        "fraction": 0.8417442430181283,
+        "images_over_capacity": 7
+      },
+      "200": {
+        "covered": 3702,
+        "excluded": 380,
+        "fraction": 0.9069083782459578,
+        "images_over_capacity": 4
+      },
+      "300": {
+        "covered": 4025,
+        "excluded": 57,
+        "fraction": 0.9860362567368937,
+        "images_over_capacity": 2
+      },
+      "400": {
+        "covered": 4082,
+        "excluded": 0,
+        "fraction": 1.0,
+        "images_over_capacity": 0
+      }
+    },
+    "recognition": {
+      "ctc_infeasible_at_num_points": 3,
+      "ctc_required_steps": {
+        "max": 31.0,
+        "mean": 5.008574228319452,
+        "median": 4.0,
+        "min": 1.0,
+        "p01": 1.0,
+        "p05": 1.0,
+        "p95": 11.0,
+        "p99": 15.0
+      },
+      "length_over_num_points": 2,
+      "lengths": {
+        "max": 28.0,
+        "mean": 4.878490935815776,
+        "median": 4.0,
+        "min": 1.0,
+        "p01": 1.0,
+        "p05": 1.0,
+        "p95": 10.0,
+        "p99": 14.0
+      },
+      "pad_token": 96
+    },
+    "unique_annotation_ids": 4082,
+    "unique_image_ids": 41
+  },
+  "source_fidelity": {
+    "bezier_endpoint_not_source_vertex": 4,
+    "exact_rec_mismatch": 0,
+    "fitted_to_original_area_ratio": {
+      "max": 2.887619899646178,
+      "mean": 0.9981977791404859,
+      "median": 1.0,
+      "min": 0.2933528354735721,
+      "p01": 0.9020641446502969,
+      "p05": 0.9999999952828084,
+      "p95": 1.000000000000002,
+      "p99": 1.0000001634481692
+    },
+    "hausdorff_pixels": {
+      "max": 57.97533281716237,
+      "mean": 0.16929227870942046,
+      "median": 2.1981024297010557e-06,
+      "min": 1.7763568394002505e-15,
+      "p01": 1.4210854715202004e-14,
+      "p05": 4.263256414560601e-14,
+      "p95": 2.348375079274517e-05,
+      "p99": 5.693244481067371
+    },
+    "iou_below_0_5": 25,
+    "iou_below_0_75": 30,
+    "matched_annotations": 4082,
+    "missing_annotations": 0,
+    "original_invalid": 0,
+    "partially_filtered_non_ascii_or_control_text": 116,
+    "polygon_iou": {
+      "max": 1.0000000000000002,
+      "mean": 0.9940317150561178,
+      "median": 0.9999999144608389,
+      "min": 0.2124832601152079,
+      "p01": 0.8365755000495327,
+      "p05": 0.9999974845556958,
+      "p95": 0.999999999999999,
+      "p99": 1.0
+    },
+    "raw_words_with_vertices_seen": 1014142,
+    "source": "datasets/hiertext/train.jsonl.gz",
+    "source_ascii_length_over_25": 2,
+    "unrecoverable_original": 0,
+    "wanted_annotations": 4082
+  }
+}

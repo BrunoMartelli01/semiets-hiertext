@@ -1,0 +1,38 @@
+{
+  "fixed_source_relation": "identical_with_valid_ignore",
+  "generation": {
+    "images": 1724,
+    "skipped": 80,
+    "skipped_care": 41,
+    "skipped_ignore": 39,
+    "written": 210265,
+    "written_ignore": 32952
+  },
+  "raw_alignment": {
+    "expected_ignore": 32991,
+    "raw_legible_false": 31963,
+    "raw_text_empty": 31964,
+    "raw_words": 210345,
+    "rec_all_pad": 32991,
+    "source_ignore_mismatch": 0
+  },
+  "sha256": {
+    "datasets/evaluation/gt_hiertext.zip": "27d13ec3eda4cd4c5170c2fd5ccec16e4e05957ba1e305b248c43778e4d631c5",
+    "datasets/evaluation/gt_hiertext_fixed.zip": "590ea3831bc01997b50846eb848b4c9e8fda0e19413a4ba3e51feb51236ca327",
+    "datasets/hiertext/test_gt_source.json": "57e04ce89fc0e3a17dc60ab2f98bcbba8a5c3ba48493a3c5f3b2172b5207bfba",
+    "datasets/hiertext/test_gt_source_fixed.json": "57e04ce89fc0e3a17dc60ab2f98bcbba8a5c3ba48493a3c5f3b2172b5207bfba",
+    "datasets/hiertext/validation.jsonl": "66d0e4122300e1f222c1b3918c62984ecef6e027ff802a0e9e4531c95d0e3290"
+  },
+  "status": "VERIFICATO",
+  "zip_comparison": {
+    "empty_to_dont_care": 32952,
+    "fixed_dont_care": 32952,
+    "images": 1724,
+    "legacy_dont_care": 0,
+    "legacy_empty": 32952,
+    "nonempty_to_dont_care": 0,
+    "rows": 210265,
+    "unaligned": 0,
+    "unchanged_normal": 177313
+  }
+}

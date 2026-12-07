@@ -1,0 +1,16 @@
+_BASE_: "SemiETS_0.5s_tile_aware_td06_20k_resume.yaml"
+
+# Curriculum continuation: resume the complete T_D=0.6 state at 20k and use
+# the stricter pseudo-detection threshold only for iterations 20001--30000.
+MODEL:
+  WEIGHTS: "output/R50/hiertext/Finetune/semi_0.5s/tile_aware_td06_seed42_20k_cont_from6k_20261122/model_final.pth"
+
+SSL:
+  PSEUDO_LABEL_INITIAL_SCORE_THR: 0.7
+  PSEUDO_LABEL_FINAL_SCORE_THR: 0.7
+
+SOLVER:
+  MAX_ITER: 30001
+  CHECKPOINT_PERIOD: 1000
+
+OUTPUT_DIR: "output/R50/hiertext/Finetune/semi_0.5s/tile_aware_td07_seed42_30k_cont_from_td06_20k_20261123"

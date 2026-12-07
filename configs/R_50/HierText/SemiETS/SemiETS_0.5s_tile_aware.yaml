@@ -1,0 +1,54 @@
+_BASE_: "SemiETS_0.5s_geometry_safe.yaml"
+
+# Single integrated HierText formulation.  It preserves NUM_QUERIES=100 and
+# checkpoint compatibility, but presents dense pages as common weak/strong
+# tiles and uses the identical tiled protocol at evaluation time.
+MODEL:
+  TRANSFORMER:
+    LOSS:
+      HARD_MINING_MAX: 4.0
+
+INPUT:
+  HIERTEXT_TILE:
+    ENABLED: True
+    SIZE: (448, 448)
+    BORDER_MARGIN: 8
+  # A 448 px source tile is resized into this range during training.
+  MIN_SIZE_TRAIN: (640, 672, 704, 736, 768, 800)
+  MAX_SIZE_TRAIN: 800
+  MIN_SIZE_TEST: 800
+  MAX_SIZE_TEST: 800
+
+SSL:
+  PSEUDO_LABEL_INITIAL_SCORE_THR: 0.4
+  PSEUDO_LABEL_FINAL_SCORE_THR: 0.7
+  FILTER_INVALID_PSEUDO_GEOMETRY: False
+  MASK_INVALID_PSEUDO_BOUNDARY_LOSS: True
+
+  # HierText pseudo-targets are substantially denser/noisier than the paper's
+  # datasets.  Ramp to a conservative final contribution after warm-up.
+  UNSUP_WEIGHT_START: 0.0
+  UNSUP_WEIGHT: 0.5
+  UNSUP_WEIGHT_RAMP_ITERS: 1000
+  PSEUDO_NO_OBJECT_WEIGHT: 0.1
+  WARM_UP: 1000
+  STAGE_WARM_UP: 5000
+
+SOLVER:
+  MAX_ITER: 6001
+  STEPS: (5000,)
+  CHECKPOINT_PERIOD: 1000
+
+TEST:
+  EVAL_PERIOD: 0
+  HIERTEXT_GT: "datasets/evaluation/gt_hiertext_fixed.zip"
+  HIERTEXT_POLYGON_MODE: "float"
+  HIERTEXT_EVAL_LEXICON: False
+  HIERTEXT_TILE:
+    ENABLED: True
+    SIZE: (448, 448)
+    OVERLAP: 0.25
+    BORDER_MARGIN: 8
+    NMS_IOU: 0.5
+
+OUTPUT_DIR: "output/R50/hiertext/Finetune/semi_0.5s/tile_aware_seed42_6k_20261118"
