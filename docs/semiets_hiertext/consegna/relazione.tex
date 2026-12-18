@@ -1,0 +1,794 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[italian]{babel}
+\usepackage{lmodern}
+\usepackage[margin=24mm,top=23mm,bottom=24mm]{geometry}
+\usepackage{amsmath,booktabs,graphicx,tabularx,xcolor,tikz,microtype}
+\usepackage{fancyhdr}
+\usepackage[
+  colorlinks=true,
+  linkcolor=black!75!blue,
+  urlcolor=black!65!blue,
+  citecolor=black!75!blue
+]{hyperref}
+\usetikzlibrary{arrows.meta,positioning}
+
+\definecolor{plotblue}{HTML}{1F4E79}
+\definecolor{plotfill}{HTML}{F4F7FA}
+
+\linespread{1.06}
+\setlength{\parskip}{0.45em}
+\setlength{\parindent}{0pt}
+\renewcommand{\arraystretch}{1.16}
+\setcounter{tocdepth}{2}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\color{black!60}Adattamento di SemiETS a HierText}
+\fancyhead[R]{\small\color{black!60}Relazione finale di laboratorio}
+\fancyfoot[C]{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\footrulewidth}{0pt}
+\setlength{\headheight}{14pt}
+
+\newcommand{\code}[1]{\texttt{\small #1}}
+
+\hypersetup{
+  pdftitle={Adattamento di SemiETS a HierText},
+  pdfauthor={Bruno Martelli},}
+
+\begin{document}
+
+\thispagestyle{plain}
+\begin{center}
+ 
+  \vspace{2.5mm}
+  {\LARGE\bfseries Adattamento di SemiETS a HierText\par}
+  \vspace{1.5mm}
+  {\large Text spotting a livello di parola con lo 0,5\%
+    delle immagini etichettate\par}
+  \vspace{2mm}
+  {\normalsize Dicembre 2026\par}
+\end{center}
+\vspace{2mm}
+\hrule
+\vspace{3mm}
+
+\begin{center}
+  \begin{minipage}{0.82\textwidth}
+    {\centering\textbf{\large Sommario}\par}
+    \vspace{2mm}
+    \small
+    \setlength{\parskip}{0.35em}
+    Questo lavoro studia l'adattamento di SemiETS, un metodo
+    semi-supervisionato per il text spotting end-to-end, al dataset
+    HierText con pochissime immagini etichettate: 41 su 8.281 di
+    training (0,5\%). Rispetto ai benchmark su cui SemiETS è nato, le
+    pagine di HierText sono molto più dense di parole e presentano
+    annotazioni gerarchiche. Senza modificare l'architettura del
+    detector né perdere la compatibilità con i pesi pre-addestrati,
+    abbiamo adattato la conversione delle annotazioni, il caricamento
+    dello split non etichettato, il ritaglio in tile in training e
+    inferenza, la gestione delle pseudo-geometrie nella loss e il
+    protocollo di valutazione.
+
+    Sulla validation interna (1.724 immagini, metrica None-E2E H-mean
+    a livello di parola senza lessico), il teacher finale addestrato
+    con rapporto 1:2 raggiunge \textbf{0,6039}, con un guadagno di
+    \textbf{+3,05 punti percentuali} rispetto al controllo supervised
+    a tile (0,5734) e di \textbf{+0,33 punti} rispetto a SemiETS 1:1
+    (0,6006) alla stessa iterazione nominale di 20.000 passi.
+  \end{minipage}
+\end{center}
+
+\vspace{-1mm}
+\begingroup
+\linespread{1.0}\selectfont
+\setlength{\parskip}{0pt}
+\makeatletter
+\renewcommand*\l@section[2]{%
+  \ifnum \c@tocdepth >\z@
+    \addpenalty\@secpenalty
+    \addvspace{0.2em \@plus\p@}%
+    \setlength\@tempdima{1.5em}%
+    \begingroup
+      \parindent \z@ \rightskip \@pnumwidth
+      \parfillskip -\@pnumwidth
+      \leavevmode \bfseries
+      \advance\leftskip\@tempdima
+      \hskip -\leftskip
+      #1\nobreak\hfil \nobreak\hb@xt@\@pnumwidth{\hss #2}\par
+    \endgroup
+  \fi}
+\makeatother
+\tableofcontents
+\endgroup
+
+\newpage
+
+\section{Introduzione e impostazione sperimentale}
+Nel text spotting end-to-end un unico modello localizza le parole
+nell'immagine e ne trascrive il testo. I due obiettivi sono legati
+ma non coincidono: una parola può essere delimitata bene dal
+detector e risultare comunque errata in lettura per un solo
+carattere sbagliato. Per questo valutiamo sia la sola
+localizzazione (\emph{detection-only}) sia il riconoscimento
+end-to-end senza dizionario esterno (\emph{None-E2E}).
+
+Annotare contorni poligonali e trascrizioni parola per parola è
+molto oneroso, specialmente su documenti o scene urbane dense di
+testo. L'apprendimento semi-supervisionato cerca di sfruttare
+molte immagini prive di etichette accanto a un piccolo insieme
+annotato. SemiETS~\cite{semiets} usa uno schema teacher--student:
+una rete \emph{teacher}, aggiornata come media mobile esponenziale
+(EMA) dello \emph{student}, genera pseudo-annotazioni sulle
+immagini non etichettate e guida lo student con loss che collegano
+coerenza spaziale e testuale.
+
+HierText~\cite{hiertext} annota parole, righe e paragrafi su scene
+naturali e documenti. In questo progetto lavoriamo e valutiamo al
+solo livello di parola, escludendo la gerarchia di righe e
+paragrafi, i punteggi quindi non coincidono con il
+benchmark ufficiale di HierText. L'obiettivo è verificare se,
+adattando SemiETS a immagini dense, il teacher semi-supervisionato superi un modello
+puramente supervisionato addestrato sugli stessi dati etichettati,
+con lo stesso budget nominale e lo stesso protocollo di inferenza.
+
+Lo split di training comprende 41 immagini etichettate (4.082
+parole) e 8.240 non etichettate; la validation interna conta 1.724
+immagini. Tutti i run principali partono dallo stesso pretrain
+Synth150K a 96 classi con seed 42. Il controllo supervised
+mantiene lo stesso wrapper teacher--student con il ramo pseudo
+disabilitato (\code{WARM\_UP} posto oltre \code{MAX\_ITER}), così
+che esposizione ai tile etichettati e media EMA del teacher
+restino identiche tra i due rami.
+
+\section{SemiETS di partenza e vincoli di HierText}
+La base di partenza è il repository pubblico \code{DrLuo/SemiETS} \cite{upstream}. Il detector è
+\emph{TransformerPureDetectorV2} con backbone ResNet-50: usa 100
+query per immagine e rappresenta ogni parola con 25 punti sulla
+centrolinea, 50 punti sul contorno (25 sul lato superiore e 25 su
+quello inferiore) e una sequenza di logit decodificata tramite
+\emph{Connectionist Temporal Classification} (CTC) su 96 classi
+(95 caratteri ASCII stampabili più il token di blank, come nei
+config originali per CTW1500).
+
+\subsection{Dal teacher allo student}
+Ogni immagine non etichettata produce una vista con perturbazioni
+leggere (\emph{weak}), passata al teacher EMA, e una con
+perturbazioni più marcate (\emph{strong}), passata allo student.
+Le predizioni del teacher vengono filtrate per confidenza di
+detection (soglia $T_D$) e ripulite dalle rilevazioni duplicate
+tramite \emph{Non-Maximum Suppression} (NMS, che tra poligoni
+sovrapposti conserva solo quello con confidenza più alta); le
+trascrizioni vengono ulteriormente filtrate sulla confidenza CTC
+media (soglia $T_R$). Le pseudo-label accettate sono quindi
+utilizzate nella vista strong per calcolare la loss dello student.
+
+Dopo un warm-up iniziale puramente supervisionato, SemiETS attiva
+il ramo non etichettato in due fasi: dapprima abbina più query
+dello student alla stessa parola del teacher (\emph{one-to-many},
+O2M) per fornire più segnale e velocizzare la convergenza, poi
+passa a un abbinamento uno-a-uno (\emph{one-to-one}, O2O) in cui a
+ogni parola corrisponde una sola query, riducendo i duplicati.
+Nella fase O2O entrano in gioco i due meccanismi adattivi del metodo: \emph{SCI}, che pesa
+la loss CTC in base alla sovrapposizione geometrica (IoU/DIoU
+poligonale) tra predizione e bersaglio, e \emph{CRC}, che pesa la
+regressione di centrolinea e contorno in base alla distanza di
+edit normalizzata fra testo predetto e target.
+
+\subsection{Differenze dai config originali e limite delle 100 query}
+Le configurazioni ufficiali allo 0,5\% per Total-Text e CTW1500
+usano già un rapporto di 1 immagine etichettata ogni 2 non
+etichettate in ogni batch (\code{SOURCE\_RATIO: (1, 2)}), soglie
+$T_D=0{,}4$ e $T_R=0{,}7$ e un peso pari a 2,0 sulla loss
+semi-supervisionata (\emph{Semi-Supervised Learning}, SSL;
+parametro \code{UNSUP\_WEIGHT: 2.0}), che regola quanto incidono
+le pseudo-label rispetto ai dati etichettati. Su HierText un peso
+così alto, unito a pseudo-label prodotte su pagine dense da sole
+41 immagini etichettate, faceva peggiorare rapidamente il modello.
+Abbiamo quindi ridotto il peso della loss SSL a 0,5 con crescita
+graduale, alzato la soglia di detection a $T_D=0{,}6$ e gestito il
+rapporto 1:2 con passaggi di backward sequenziali su singola GPU.
+
+Il limite principale riguarda però le 100 query fisse per immagine.
+Nella validation interna 607 pagine su 1.724 superano le 100
+parole, per cui a pagina intera il modello può coprirne al massimo
+il \textbf{70,97\%} (125.842 su 177.313); un limite analogo vale
+sul training etichettato, dove 12 immagini su 41 superano le 100
+parole. Per non modificare il decoder e mantenere compatibili i
+pesi pre-addestrati, abbiamo conservato le 100 query operando su
+ritagli (tile) di pagina.
+
+\section{Conversione dei dati e verifica dello split}
+HierText distribuisce le annotazioni in file JSONL gerarchici
+(paragrafi, righe, parole con vertici, testo e flag di
+leggibilità). Lo script \code{tools/convert\_hiertext.py} estrae
+ogni parola nel formato COCO esteso richiesto da SemiETS, salvando
+bounding box, token testuali e punti di controllo di due curve di
+Bézier cubiche.
+
+\subsection{Interpolazione Bézier e caricamento nel modello}
+Per ciascuna parola, i vertici sono portati in pixel e contenuti
+nei limiti della pagina. Dopo la validazione dell'anello
+poligonale, lo script individua i quattro angoli estremi per
+separare il lato superiore da quello inferiore (con un fallback
+sinistra--destra nei casi non quadrilateri), ricampiona ciascuna
+catena su 20 punti equidistanti in lunghezza d'arco e stima ai
+minimi quadrati una Bézier cubica con gli estremi fissi:
+\[
+B(t) = (1-t)^3 P_0 + 3(1-t)^2 t P_1 + 3(1-t) t^2 P_2 + t^3 P_3,
+\qquad 0 \le t \le 1.
+\]
+Se la boundary ricostruita risulta degenere o auto-intersecante,
+il convertitore ripiega sul bounding box della parola. Nel loader
+(\code{adet/data/datasets/text.py}) le due curve sono campionate
+su 25 punti, allineate nell'ordine atteso e mediate punto a punto
+per ricavare la centrolinea; il contorno chiuso a 50 punti
+concatena il primo lato e il secondo in ordine inverso, come nel
+codice originale.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabularx}{\linewidth}{@{}lrr>{\raggedright\arraybackslash}X@{}}
+\toprule
+Insieme & Immagini & Parole & File e ruolo nel protocollo finale \\
+\midrule
+Labeled & 41 & 4.082 &
+  \code{train\_96voc\_0.5\_labeled.json}
+  (split etichettato, 0,5\% del training). \\
+Unlabeled & 8.240 & 0 &
+  \code{train\_96voc\_0.5\_v2\_unlabeled.json}
+  (image-only, \code{annotations=[]}; target solo dal teacher). \\
+Validation & 1.724 & 177.313 &
+  \code{test\_filtered.json} e archivio GT di valutazione
+  (parole care; 32.952 righe \emph{ignore}). \\
+\bottomrule
+\end{tabularx}
+\caption{Composizione degli split di HierText utilizzati negli
+  esperimenti.}
+\label{tab:datasets}
+\end{table}
+
+\subsection{Dati non etichettati e qualità della conversione}
+Nel ramo non etichettato SemiETS non deve mai accedere a ground
+truth: per questo lo split unlabeled è costruito come file JSON
+privo di annotazioni (\code{annotations=[]}), riducendo anche il
+costo di caricamento in memoria. Registro e mapper
+(\code{adet/data/dataset\_mapper.py}) sono stati estesi per
+riconoscere i suffissi \code{unlabel}/\code{unlabeled} e creare
+\code{Instances} vuote complete dei campi attesi (\code{beziers},
+\code{polyline}, \code{boundary} e \code{texts}), gestendo in modo
+uniforme sia le immagini senza etichette sia eventuali tile privi
+di testo.
+
+Il controllo geometrico della conversione mostra risultati molto
+puliti: tutte le 4.082 boundary labeled e tutte le 177.313
+boundary care di validation ricostruite dal loader sono valide e
+interne all'immagine. La IoU rispetto ai poligoni originali ha
+mediana 1,0000 in entrambi i casi, con media 0,9940 sul labeled
+(25 istanze sotto 0,5 e 4 fallback al box) e 0,9951 sulla
+validation (769 istanze sotto 0,5 e 312 fallback al box).
+Restano invece due limiti legati al ramo di riconoscimento: da un
+lato, il decoder testuale emette al massimo 25 passi CTC per
+parola (uno per ciascun punto lungo la centrolinea), quindi non
+può trascrivere per intero parole troppo lunghe (3 nel training
+etichettato e 179 nella validation); dall'altro, il vocabolario a
+96 classi copre solo i 95 caratteri ASCII stampabili, per cui
+eventuali lettere accentate o simboli fuori alfabeto vengono
+scartati (coinvolgendo 116 parole nel training etichettato e
+3.287 nella validation), rendendo impossibile la trascrizione
+esatta rispetto al ground truth.
+
+\section{Tiling e coerenza geometrica}
+\label{sec:tiling}
+Il modulo \code{adet/data/hiertext\_tiling.py} implementa il
+ritaglio in tile $448 \times 448$ pixel sia in training sia in
+inferenza, in modo controllato da configurazione.
+
+\subsection{Ritaglio in training e correzione del resize}
+Prima delle augmentation, la pipeline estrae un riquadro di
+$448 \times 448$ pixel. Per evitare di campionare ritagli vuoti
+sulle immagini etichettate, si sceglie a caso una parola che entri
+per intero nel riquadro e la si usa per posizionare il ritaglio,
+garantendo così la presenza di almeno una parola valida. Dopo il
+taglio si mantengono solo le parole che restano fuori da una
+fascia di sicurezza di 8 pixel lungo i lati tagliati del tile,
+così da escludere parole spezzate a metà. Sulle immagini non etichettate la finestra è invece
+scelta casualmente dalle sole dimensioni dell'immagine. Poiché il ritaglio precede la biforcazione tra
+vista weak e strong, teacher e student lavorano sempre sugli
+stessi pixel di partenza. I tile vengono poi ridimensionati con
+lato corto scelto tra 640 e 800 pixel e limite di 800
+pixel sul lato lungo in training, e dimensione fissa 800 in test.
+
+Poiché teacher e student ricevono lo stesso tile ma con
+trasformazioni geometriche diverse (ridimensionamento o rotazione),
+per usare i poligoni predetti dal teacher come bersagli dello
+student occorre riportarne le coordinate dalla vista weak alla
+vista strong. SemiETS registra la matrice della trasformazione
+applicata a ciascuna vista ($M_w$ per la vista weak e $M_s$ per la
+vista strong, includendo anche lo spostamento dovuto al ritaglio
+del tile) e trasforma ogni punto del teacher $\tilde p_w$ nella
+vista strong invertendo la prima trasformazione e applicando la
+seconda:
+\[
+\tilde p_s = M_s M_w^{-1} \tilde p_w.
+\]
+Nel codice originale di SemiETS (\code{ResizeShortestEdgeWithRecord})
+la matrice di ridimensionamento usava però un fattore di scala
+approssimato, che non teneva conto né del limite sul lato lungo
+(\code{MAX\_SIZE}) né dell'arrotondamento a pixel interi delle
+dimensioni finali $(w', h')$. Su immagini molto allungate le
+coordinate trasferite dal teacher risultavano così spostate
+rispetto ai pixel reali della vista strong (su HierText a pagina
+intera accadeva in circa il 4,64\% delle viste). In
+\code{adet/data/augmentation.py} abbiamo corretto il calcolo
+registrando i rapporti reali $s_x = w'/w$ e $s_y = h'/h$. Prima di
+passare i bersagli allo student, vengono inoltre scartate le
+predizioni del teacher che ricadono nella fascia di 8 pixel dei
+lati tagliati del tile, per evitare di addestrare la rete su
+parole troncate.
+
+\subsection{Ricomposizione della pagina in inferenza}
+In valutazione ogni pagina viene coperta da una griglia
+deterministica di tile $448 \times 448$ con overlap del 25\%
+(passo 336 pixel, con ultimo tile allineato al bordo della
+pagina). Su ciascun tile il modello produce fino a 100 predizioni
+sopra soglia 0,40; vengono scartate quelle che toccano il margine
+di 8 pixel di un bordo interno, mentre le superstiti sono
+riportate in coordinate pagina sommando l'origine $(x_0, y_0)$ del
+tile. Poiché i tile si sovrappongono del 25\%, la stessa parola
+può essere rilevata più volte: ordiniamo quindi tutti i candidati
+della pagina per confidenza ed eliminiamo i duplicati i cui
+poligoni si sovrappongono con IoU (rapporto tra intersezione e
+unione delle aree) almeno pari a 0,5. Le 100 query lavorano così
+su aree ridotte, permettendo al sistema di restituire anche ben
+più di 100 parole per pagina, come illustrato nella
+Figura~\ref{fig:tiling_demo}. Restano critiche soltanto le parole
+più grandi di un tile o tagliate in tutte le viste (si notino,
+nella stessa figura, i titoli molto estesi in alto).
+
+\begin{figure}[ht]
+\centering
+\begin{minipage}[t]{0.485\linewidth}
+  \centering
+  \includegraphics[width=\linewidth]{figs/hiertext_full_100q.jpg}
+  \par\vspace{1.5mm}
+  {\footnotesize (a) Pagina intera (SemiETS @1999): 100 predizioni
+    (tetto delle query).}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.485\linewidth}
+  \centering
+  \includegraphics[width=\linewidth]{figs/hiertext_tiled_r12.jpg}
+  \par\vspace{1.5mm}
+  {\footnotesize (b) Inferenza a tile (SemiETS 1:2 @20k): 185
+    predizioni su 15 tile.}
+\end{minipage}
+\caption{Confronto su una pagina densa della validation HierText
+   $1500 \times 950$~px, 198 parole
+  care nel GT). Le linee tratteggiate in (b) mostrano la griglia
+  di tile $448 \times 448$ con overlap del 25\%; tutte le
+  predizioni sono filtrate a soglia 0,40 e deduplicate sull'intera
+  pagina.}
+\label{fig:tiling_demo}
+\end{figure}
+
+\section{Loss semi-supervisionata e accumulo dei gradienti}
+\subsection{Gestione dei contorni auto-intersecanti}
+\label{sec:bd_valid}
+Il modello predice i 50 punti del contorno in modo indipendente
+(con una loss L1 punto per punto), senza alcun vincolo che
+impedisca ai segmenti di incrociarsi. Su HierText il problema è
+molto più marcato che sugli altri dataset, perché molte parole
+sono corte o minuscole: dover posizionare 25 punti per lato su
+pochi pixel fa sì che un piccolo errore basti a intrecciare il
+contorno su sé stesso (auto-intersezione), rendendo il poligono
+geometricamente invalido. Sulle predizioni a pagina intera del
+teacher supervised dopo 2.000 iterazioni abbiamo trovato 22.658
+poligoni auto-intersecanti su 131.563 (17,22\%). Nel codice
+originale di SemiETS il ramo SSL non controllava questa anomalia:
+la NMS riparava il poligono solo per calcolare l'IoU, ma lasciava
+intatti i 50 punti grezzi auto-intersecanti come bersagli per lo
+student (nel run SemiETS a pagina intera gli invalidi salivano
+così al 20,29\%).
+
+Per evitare che lo student imparasse contorni deformati, abbiamo
+implementato prima un filtro che scartava l'intera pseudo-parola
+quando il poligono era invalido, ma questo eliminava anche esempi
+utili per la classificazione e la lettura, peggiorando la metrica
+end-to-end. Abbiamo quindi sviluppato una maschera selettiva
+(\code{bd\_valid}, aggiunta in \code{adet/utils/polygon\_utils.py},
+\code{SemiETS.py} e \code{losses.py}): controlliamo con Shapely se
+il poligono grezzo del teacher è valido e di area positiva e,
+quando non lo è, escludiamo quella parola solo dalla loss sui
+punti del contorno (\code{loss\_bd\_points}) e, nella loss
+testuale, evitiamo di calcolare il peso geometrico SCI sul
+poligono invalido (mantenendo peso fisso pari a 1). In questo modo
+lo student non insegue geometrie rotte ma continua a ricevere
+supervisione su presenza della parola, centrolinea e trascrizione.
+
+\subsection{Iperparametri SSL e backward sequenziali per il rapporto 1:2}
+Nei run a tile conclusivi l'addestramento usa AdamW con learning
+rate $5 \times 10^{-5}$, decadimento $0{,}1$ a iterazione 5.000, weight decay $10^{-4}$,
+gradient clipping a norma L2 massima 0,1, precisione mista
+automatica (AMP) e teacher EMA con momento 0,999. Dopo 1.000
+iterazioni di warm-up supervised, il peso SSL $\lambda$ cresce
+linearmente da 0 a 0,5 tra le iterazioni 1.000 e 2.000; il
+matching resta O2M fino a 4.999 e passa a O2O esattamente a
+iterazione 5.000 (\code{STAGE\_WARM\_UP: 5000}). Il peso di
+classificazione per le query unlabeled non abbinate è 0,1, l'hard
+mining di CRC è limitato a $4\times$, e le soglie finali sono
+$T_D=0{,}6$ e $T_R=0{,}7$.
+
+Per eseguire il confronto 1:2 su una singola RTX 3070 da 8~GB
+senza incorrere negli OOM osservati oltre 5,6~GB con il backward
+congiunto, abbiamo implementato \code{SplitBackwardAMPTrainer} in
+\code{tools/train\_semi.py}. Riprendendo esattamente dallo stato
+SemiETS $T_D=0{,}6$ a 6.000 iterazioni (pesi, teacher EMA,
+optimizer e scheduler), ogni passo campiona 1 tile etichettato e 2
+tile non etichettati da immagini distinte, accumulando i
+gradienti con tre backward separati (uno per il tile etichettato
+e due per i tile non etichettati, pesati in media con
+$\lambda=0{,}5$) e liberando la memoria del grafo tra un
+passaggio e l'altro prima del singolo aggiornamento dei pesi. La
+continuazione 6k--20k ha richiesto 18 ore e 25 minuti con picco
+allocato di 4.056~MiB; lo stato AdamW conferma 13.984
+aggiornamenti effettivi su 14.000 passi nominali (16 step saltati
+da AMP).
+
+\section{Protocollo di valutazione su HierText}
+Il file \code{validation.jsonl} di HierText contiene 210.345
+parole su 1.724 immagini; 32.991 risultano contrassegnate come
+illeggibili o prive di caratteri ASCII codificabili. Escluse 80
+geometrie degeneri (41 leggibili e 39 da ignorare), l'archivio di
+valutazione esporta 210.265 righe: 177.313 parole leggibili
+(\emph{care}) e 32.952 da ignorare (\emph{do-not-care}).
+Nell'evaluator di SemiETS (\code{text\_eval\_script.py}), una
+regione del ground truth viene ignorata nel calcolo solo se la sua
+trascrizione è esattamente la stringa convenzionale \code{\#\#\#}.
+Se quelle 32.952 regioni restano invece a stringa vuota, vengono
+contate come bersagli validi da trovare e leggere (gonfiando il
+denominatore del recall da 177.313 a 210.265 e conteggiando come
+falsi positivi le predizioni che vi ricadono): sulle stesse
+identiche predizioni questo errore abbasserebbe il None-E2E H di
+3,04 punti (da 0,2670 a 0,2366). Lo script
+\code{tools/fix\_hiertext\_gt\_safe.py} allinea il JSONL originale
+all'archivio \code{gt\_hiertext\_fixed.zip}, scrivendo
+\code{\#\#\#} sulle 32.952 regioni da ignorare e lasciando intatte
+le 177.313 parole \emph{care} e tutte le coordinate poligonali.
+
+La valutazione principale esegue \code{-{}-eval-only} sul ramo
+teacher, senza lessico e con soglia detection 0,40. Una detection
+è corretta se supera IoU 0,5 su una parola \emph{care} libera; le
+predizioni che ricadono per oltre il 50\% della propria area in
+una regione \code{\#\#\#} vengono escluse dal conteggio e non
+penalizzano la precisione. In None-E2E deve coincidere anche il
+testo normalizzato (maiuscole e punteggiatura ai margini). Da
+precisione $P$ e recall $R$ si calcola la media armonica
+$H = 2PR / (P + R)$.
+
+Un secondo aspetto, del tutto indipendente dal ground truth e non
+legato alle regioni \emph{do-not-care}, riguarda la geometria dei
+poligoni \emph{predetti dal modello}
+(\code{adet/evaluation/hiertext\_geometry.py}). Come visto nella
+Sezione~\ref{sec:bd_valid}, una quota delle predizioni esce dalla
+rete con contorni auto-intersecanti (22.658 su 131.563 nel
+controllo supervised dopo 2.000 iterazioni). L'evaluator originale
+di SemiETS aggravava il problema troncando a intero
+le coordinate di tutti i dataset eccetto CTW1500: sulle 131.563
+predizioni questo cast rompe 10.722 poligoni validi e ne rende
+incidentalmente validi 2.273 già invalidi, facendo salire gli
+scarti a 31.107 .
+Sullo stesso ground truth e sullo
+stesso insieme fisso di 131.563 predizioni a immagine intera del
+teacher supervised dopo 2.000 iterazioni, abbiamo confrontato tre
+regole di post-processing: il troncamento a pixel interi originale
+(\code{legacy}), il mantenimento delle coordinate decimali con
+scarto dei soli poligoni invalidi (\code{float}) e la riparazione
+dei soli poligoni invalidi riapprossimandone separatamente i due
+lati con curve di Bézier cubiche a estremi fissi
+(\code{bezier\_float}).
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Trattamento dei poligoni predetti (supervised @2k) &
+  Poligoni tenuti & P E2E & R E2E & H E2E \\
+\midrule
+Troncamento a pixel interi (\code{legacy}) &
+  100.456 & 0,3782 & 0,2063 & 0,2670 \\
+Coordinate decimali (\code{float}, scarto invalidi) &
+  108.905 & 0,3609 & 0,2127 & \textbf{0,2677} \\
+Riparazione Bézier (\code{bezier\_float}) &
+  128.612 & 0,3206 & 0,2220 & 0,2624 \\
+\bottomrule
+\end{tabular}
+\caption{Confronto delle tre regole geometriche applicate allo
+  stesso insieme fisso di 131.563 predizioni sullo stesso ground
+  truth (\code{gt\_hiertext\_fixed.zip}).}
+\label{tab:audit_eval}
+\end{table}
+
+Dalla Tabella~\ref{tab:audit_eval} emergono due indicazioni
+chiare. Evitare il troncamento a intero con la modalità
+\code{float} fa salire i poligoni validi conservati da 100.456 a
+108.905 (+8.449 netti) e porta H a 0,2677 (+0,07 punti). La
+riparazione Bézier recupera 19.707 dei 22.658 poligoni invalidi
+(scartando i 2.951 rimasti invalidi) e aumenta leggermente il
+recall, ma reintroduce molte predizioni imprecise che fanno calare
+la precisione di 4,03 punti e peggiorano H (0,2624). Abbiamo
+quindi adottato la modalità \code{float} per tutti gli
+esperimenti.
+
+\section{Risultati sperimentali}
+
+\subsection{Immagine intera contro inferenza a tile}
+Per separare l'effetto del tiling dal contributo vero e proprio
+dell'apprendimento semi-supervisionato, la
+Tabella~\ref{tab:full_vs_tiled} affianca i risultati ottenuti a
+immagine intera (senza tile) a quelli dei primi run con tile
+$448 \times 448$, tutti valutati sullo stesso protocollo
+(\code{gt\_hiertext\_fixed.zip}, modalità \code{float}, senza
+lessico, soglia 0,40).
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Configurazione (teacher) & Det.\ H & E2E P & E2E R & E2E H &
+  Invalidi \\
+\midrule
+\multicolumn{6}{@{}l}{\emph{Immagine intera (senza tile)}} \\
+Supervised @2k & 0,5828 & 0,3609 & 0,2127 & 0,2677 & 17,22\% \\
+SemiETS 1:1 @2k & 0,5785 & 0,3517 & 0,2174 & 0,2687 & 20,29\% \\
+SemiETS (\code{bd\_valid}) @15k & 0,5360 & 0,2803 & 0,1894 &
+  0,2261 & 13,56\% \\
+\midrule
+\multicolumn{6}{@{}l}{\emph{Con tile $448 \times 448$ (6.000 iterazioni)}} \\
+Supervised @6k & 0,8184 & 0,6441 & 0,5260 & \textbf{0,5791} &
+  3,63\% \\
+SemiETS 1:1 ($T_D=0{,}4$) @6k & 0,8220 & 0,6381 & 0,5296 &
+  0,5788 & 7,59\% \\
+\bottomrule
+\end{tabular}
+\caption{Confronto tra inferenza a immagine intera e introduzione
+  del tiling sullo stesso protocollo (\code{float}, senza lessico).
+  La colonna \emph{Invalidi} riporta la quota di poligoni scartati
+  per auto-intersezione.}
+\label{tab:full_vs_tiled}
+\end{table}
+
+I numeri della Tabella~\ref{tab:full_vs_tiled} mostrano tre
+evidenze nette. In primo luogo, senza tile il ramo SSL non porta
+benefici apprezzabili: a 2.000 iterazioni SemiETS supera il
+supervised di appena +0,10 punti in E2E H, e prolungando il
+training fino a 15.000 iterazioni (pur con la maschera
+\code{bd\_valid}) la metrica addirittura peggiora. In questo
+regime, il tetto delle 100 query per immagine e la bassa
+risoluzione del testo minuto tengono il recall end-to-end intorno
+al 21--22\% e lasciano una quota molto alta di contorni
+auto-intersecanti.
+
+In secondo luogo, il passaggio ai tile $448 \times 448$ trasforma
+completamente le prestazioni già sul solo supervised: l'E2E H
+cresce di \textbf{+31,14 punti} (e la Detection H di +23,56), il
+recall end-to-end più che raddoppia e i poligoni invalidi crollano
+sotto il 4\%, perché le parole piccole vengono viste a risoluzione
+molto più alta. Infine, a 6.000 iterazioni SemiETS con la soglia
+originale $T_D=0{,}4$ eguaglia di fatto il supervised (0,5788
+contro 0,5791): il grande salto iniziale è quindi un effetto
+strutturale del tiling e non dell'SSL.
+
+\subsection{Contributo dell'SSL a tile: soglia $T_D$ e rapporto 1:2}
+Sbloccata la capacità del modello con il tiling, la
+Tabella~\ref{tab:final} e la Figura~\ref{fig:final_chart}
+confrontano i teacher a 20.000 iterazioni al variare della soglia
+di detection $T_D$ (mantenendo $T_R = 0{,}7$) e del rapporto
+labeled/unlabeled.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+Teacher tiled @20k & Det.\ P & Det.\ R & Det.\ H &
+  E2E P & E2E R & E2E H \\
+\midrule
+Supervised & 0,9092 & 0,7381 & 0,8148 &
+  0,6399 & 0,5194 & 0,5734 \\
+SemiETS 1:1 ($T_D=0{,}4$, $T_R=0{,}7$) & 0,8342 & 0,7962 &
+  0,8147 & 0,5737 & 0,5476 & 0,5603 \\
+SemiETS 1:1 ($T_D=0{,}6$, $T_R=0{,}7$) & 0,9454 & 0,6994 &
+  0,8040 & 0,7062 & 0,5225 & 0,6006 \\
+SemiETS 1:2 ($T_D=0{,}6$, $T_R=0{,}7$) & 0,9473 & 0,6954 &
+  0,8021 & 0,7132 & 0,5236 & \textbf{0,6039} \\
+\bottomrule
+\end{tabular}
+\caption{Confronto principale dei teacher a tile dopo 20.000
+  iterazioni sulla validation interna (policy \code{float},
+  lessico disabilitato, soglia 0,40).}
+\label{tab:final}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1.22cm,y=0.64cm,font=\small]
+\foreach \v in {55,56,57,58,59,60,61}{
+  \pgfmathsetmacro{\xx}{\v-55}
+  \draw[black!12] (\xx,0.35) -- (\xx,4.45);
+  \node[below,black!70] at (\xx,0.35) {\v};
+}
+\draw[black!40] (0,0.35) -- (6,0.35);
+\foreach \y/\v/\n in {
+  4/56.03/{SemiETS 1:1 ($T_D=0{,}4$)},
+  3/57.34/{Supervised},
+  2/60.06/{SemiETS 1:1 ($T_D=0{,}6$)},
+  1/60.39/{SemiETS 1:2 ($T_D=0{,}6$)}
+}{
+  \pgfmathsetmacro{\pos}{\v-55}
+  \node[left] at (-0.1,\y) {\n};
+  \draw[plotblue, line width=1.4pt] (0,\y) -- (\pos,\y);
+  \fill[plotblue] (\pos,\y) circle [radius=2.4pt];
+  \node[right] at (\pos+0.08,\y)
+    {\pgfmathprintnumber[fixed,precision=2,use comma]{\v}\%};
+}
+\node[below] at (3,-0.32) {None-E2E H-mean (\%)};
+\end{tikzpicture}
+\caption{Confronto sintetico della metrica None-E2E H-mean a
+  20.000 iterazioni nel protocollo a tile.}
+\label{fig:final_chart}
+\end{figure}
+
+Con la soglia originale $T_D=0{,}4$, prolungare SemiETS fino a
+20.000 iterazioni danneggia il modello (-1,31 punti sul
+supervised): il recall sale, ma le troppe pseudo-detection
+rumorose fanno crollare la precisione end-to-end. Alzando la sola
+soglia di detection a $T_D=0{,}6$, invece, l'SSL produce un
+guadagno stabile: SemiETS 1:1 passa da 0,5866 (a 6k) a
+\textbf{0,6006} a 20k (+2,72 punti sul supervised). Ripartendo
+dallo stesso checkpoint a 6.000 iterazioni con il rapporto 1:2, il
+teacher finale raggiunge \textbf{0,6039}: \textbf{+3,05 punti} sul
+supervised a tile e \textbf{+0,33 punti} sul SemiETS 1:1, con
+appena il 2,21\% di poligoni scartati (2.987 su 134.986 predizioni
+ricomposte da 230.745 grezze su tile).
+
+Dalla Tabella~\ref{tab:final} emerge una dinamica precisa:
+rispetto al supervised, i due SemiETS con $T_D=0{,}6$ cedono circa
+un punto in Detection H perché diventano più selettivi (precisione
+di detection fino a 0,9473 ma recall più basso), mentre sul
+riconoscimento end-to-end guadagnano fino a +7,33 punti di
+precisione migliorando leggermente anche il recall. Anche nel
+passaggio da 1:1 a 1:2, il beneficio si concentra nella qualità
+congiunta di localizzazione e trascrizione.
+
+\section{Discussione e limiti}
+\subsection{Confronto con SemiETS CVPR 2025}
+Nella Tabella~1 del paper originale~\cite{semiets}, allo 0,5\%
+labeled senza lessico, il passaggio da supervised a SemiETS vale
+58,8 $\rightarrow$ 72,0 (+13,2 punti) su Total-Text e 30,1
+$\rightarrow$ 53,5 (+23,4 punti) su CTW1500. Il nostro confronto
+locale passa da 57,34 a 60,39 (+3,05 punti): stesso segno, ma
+margine più contenuto. Poiché cambiano dataset, densità delle
+pagine, tiling, peso SSL e valutatore, non ha senso paragonare i
+punteggi assoluti né trattare lo scarto come errore rispetto a una
+replica del paper.
+
+\subsection{Limiti metodologici e sviluppi possibili}
+L'analisi isola con chiarezza il peso delle scelte di valutazione
+(+3,11 punti tra marcatore \code{\#\#\#} e coordinate \code{float}
+sulle stesse predizioni) e quello del tiling (condiviso da
+supervised e SemiETS a 6k), e mostra che alzare $T_D$ a 0,6 è
+decisivo per ottenere un vantaggio netto del ramo SSL a 20k.
+Restano però quattro limiti principali da tenere presenti:
+\begin{itemize}
+  \setlength{\itemsep}{2pt}
+  \item \textbf{Un solo seed e un solo split:} tutti i run finali
+    usano seed 42 e le stesse 41 immagini etichettate. Senza
+    ripetere le prove su più split non possiamo stimare la
+    variabilità dei risultati: il margine di +0,33 punti del
+    rapporto 1:2 sull'1:1 va quindi letto come un risultato
+    puntuale, non come una prova di significatività statistica.
+  \item \textbf{Soglie tarate sulla validation e dettagli del
+    rapporto 1:2:} la soglia $T_D=0{,}6$ è stata scelta analizzando
+    gli errori sullo stesso set di validation usato per la
+    valutazione finale, il che può rendere il punteggio
+    leggermente ottimistico rispetto a un test set separato.
+    Inoltre, nel passaggio da 1:1 a 1:2 non aumenta solo il numero
+    di tile non etichettati per passo, ma cambia anche il modo in
+    cui si media la loss (su due backward separati anziché un
+    unico batch).
+  \item \textbf{Parole grandi tagliate dai tile $448 \times 448$:}
+    dividere le immagini in finestre da $448 \times 448$ pixel
+    risolve il problema del testo fitto e minuto, ma penalizza le
+    scritte molto grandi (come titoli o insegne, visibili nella
+    Figura~\ref{fig:tiling_demo}). Sulla validation, 307 parole
+    leggibili su 177.313 (0,17\%, in 199 immagini) superano
+    fisicamente i 448 pixel in larghezza o altezza e non possono
+    mai entrare intere in un singolo tile; tenendo conto della
+    griglia con overlap del 25\% e del margine interno di 8 pixel,
+    2.732 parole (1,54\%, distribuite su 823 immagini su 1.724)
+    risultano tagliate o escluse ai bordi in ogni tile.
+  \item \textbf{Ambito della metrica, vocabolario e costi:} la
+    valutazione misura solo la lettura per parola sulla validation
+    (non la gerarchia di linee e paragrafi né il test ufficiale di
+    HierText); il vocabolario ASCII e i 25 passi CTC escludono
+    caratteri non ASCII e parole molto lunghe; infine, l'inferenza
+    a tile (25.155 ritagli in totale) richiede circa 53 minuti su
+    una RTX 3070 (41 di inferenza e 12 di ricomposizione e calcolo
+    delle metriche).
+\end{itemize}
+Per consolidare il lavoro converrà ripetere gli esperimenti su più
+seed e split con un test set indipendente, affiancare ai tile una
+vista a immagine intera (inferenza multiscala) per recuperare le
+parole più grandi di 448 pixel, e misurare separatamente l'effetto
+del numero di tile da quello della media della loss nel rapporto
+1:2.
+
+\section{Conclusioni e riproducibilità}
+Il porting sviluppato consente di addestrare e valutare SemiETS
+sulle pagine dense di HierText con sole 41 immagini etichettate su
+8.281, preservando le 100 query del decoder e i pesi
+pre-addestrati. I passaggi chiave sono stati la conversione
+word-level controllata, lo split unlabeled image-only, la
+correzione della matrice di resize, il tiling coerente tra viste
+weak e strong con ricomposizione e deduplicazione, il
+mascheramento selettivo
+delle pseudo-boundary auto-intersecanti e la definizione di un
+protocollo di valutazione coerente con le regioni illeggibili di
+HierText.
+
+Nel protocollo interno a tile (policy \code{float}, soglia 0,40,
+senza lessico), il teacher SemiETS 1:2 con $T_D=0{,}6$ e
+$T_R=0{,}7$ raggiunge \textbf{0,6039} di None-E2E H-mean a 20.000
+iterazioni: \textbf{+3,05 punti percentuali} sul controllo
+supervised omogeneo (0,5734) e \textbf{+0,33 punti} su SemiETS 1:1
+(0,6006).
+
+\subsection{Come ripetere verifiche e run}
+Il codice consegnato è confrontabile con
+\code{DrLuo/SemiETS@fe1bf7e} e comprende 9 file di test in
+\code{tests/} su resize, geometria, tiling, istanze vuote,
+evaluator, filtro/maschera boundary, backward sequenziale e reset
+della cache CUDA. Tramite \code{tools/reproduce\_hiertext.sh}
+è possibile:
+\begin{enumerate}
+  \setlength{\itemsep}{2pt}
+  \item rivalutare i checkpoint finali con
+    \code{bash tools/reproduce\_hiertext.sh eval} passando il
+    percorso di \code{model\_final.pth} (\code{-{}-eval-only},
+    teacher, \code{gt\_hiertext\_fixed.zip}, \code{float}, tile
+    $448 \times 448$, overlap 25\%, margine 8~px, deduplicazione
+    a IoU 0,5, lessico disabilitato);
+  \item ripetere la continuazione 1:1 o 1:2 dallo stato @6k (o il
+    riaddestramento dal pretrain Synth150K con seed 42) mantenendo
+    separate le directory di training e valutazione e registrando
+    configurazione risolta e hash dei pesi.
+\end{enumerate}
+
+\begin{thebibliography}{9}
+\small
+\bibitem{semiets}
+D.~Luo, H.~Zhu, Z.~Zhang, D.~Liang, X.~Xie, Y.~Liu e X.~Bai.
+\emph{SemiETS: Integrating Spatial and Content Consistencies for
+Semi-Supervised End-to-end Text Spotting}.
+CVPR, 2025. \href{https://arxiv.org/abs/2504.09966}{arXiv:2504.09966}.
+
+\bibitem{hiertext}
+S.~Long, S.~Qin, D.~Panteleev, A.~Bissacco, Y.~Fujii e M.~Raptis.
+\emph{Towards End-to-End Unified Scene Text Detection and Layout
+Analysis}.
+CVPR, 2022. \href{https://arxiv.org/abs/2203.15143}{arXiv:2203.15143}.
+
+\bibitem{upstream}
+D.~Luo et al.
+\emph{SemiETS, repository pubblico di riferimento}.
+\href{https://github.com/DrLuo/SemiETS/tree/fe1bf7e57e4236b5ca1464c3be44eea86eb2ef57}
+{Snapshot al commit \texttt{fe1bf7e}}.
+\end{thebibliography}
+
+\end{document}

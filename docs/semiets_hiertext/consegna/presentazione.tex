@@ -1,0 +1,266 @@
+\documentclass[aspectratio=169,11pt]{beamer}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[italian]{babel}
+\usepackage{lmodern,booktabs,tabularx,tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\definecolor{ink}{HTML}{15283A}
+\definecolor{teal}{HTML}{006D69}
+\definecolor{soft}{HTML}{EBF4F2}
+\definecolor{muted}{HTML}{566877}
+\setbeamercolor{normal text}{fg=ink,bg=white}
+\setbeamercolor{frametitle}{fg=ink}
+\setbeamercolor{structure}{fg=teal}
+\setbeamercolor{block title}{fg=white,bg=teal}
+\setbeamercolor{block body}{fg=ink,bg=soft}
+\setbeamerfont{frametitle}{size=\Large,series=\bfseries}
+\setbeamertemplate{navigation symbols}{}
+\setbeamersize{text margin left=8mm,text margin right=8mm}
+\setbeamertemplate{footline}{%
+  \leavevmode\hbox{\begin{beamercolorbox}[wd=\paperwidth,ht=2.8ex,dp=1.4ex,leftskip=8mm,rightskip=8mm]{normal text}%
+  \color{muted}\scriptsize SemiETS su HierText\hfill\insertframenumber
+  \end{beamercolorbox}}}
+
+\begin{document}
+\begin{frame}[plain]
+\vspace{9mm}
+{\large\color{teal} Laboratorio di text spotting\par}
+\vspace{3mm}
+{\huge\bfseries Adattamento di SemiETS\\ a HierText\par}
+\vspace{5mm}
+{\Large Dalla pagina densa alla pseudo-label di parola\par}
+\vspace{8mm}
+\begin{beamercolorbox}[sep=2.8mm,wd=0.78\textwidth]{block body}
+\large\textbf{41} immagini labeled \hfill \textbf{0,6039} None-E2E H
+\end{beamercolorbox}
+\vspace{4mm}
+{\small\color{muted} Dicembre 2026}
+\end{frame}
+
+\begin{frame}{Il problema è la densità della pagina}
+\begin{columns}[T,onlytextwidth]
+\column{.48\textwidth}
+\begin{block}{HierText}
+\begin{itemize}
+\item 8.281 immagini di training
+\item 41 labeled, 8.240 unlabeled
+\item Annotazioni di parole, linee e paragrafi
+\end{itemize}
+\end{block}
+\column{.46\textwidth}
+\begin{block}{SemiETS}
+\begin{itemize}
+\item Teacher EMA e student
+\item 100 query per input
+\item Contorno e trascrizione per parola
+\end{itemize}
+\end{block}
+\end{columns}
+\vspace{4mm}
+{\Large\color{teal}\textbf{70,97\%}}\quad tetto teorico di copertura delle parole care con 100 query per pagina intera.
+\vspace{2mm}
+
+{\small\color{muted} Conteggio sulla validation. Una query per parola.}
+\end{frame}
+
+\begin{frame}{Dal poligono HierText al target di SemiETS}
+\begin{center}
+\begin{tikzpicture}[font=\small,node distance=5mm,
+ card/.style={draw=teal,fill=soft,rounded corners=2pt,text width=25mm,align=center,minimum height=16mm}]
+\node[card] (json) {JSONL gerarchico\\paragrafi, linee, parole};
+\node[card,right=of json] (poly) {Poligono per parola\\in coordinate pixel};
+\node[card,right=of poly] (curve) {Due Bézier cubiche\\per il contorno};
+\node[card,right=of curve] (pt) {25 coppie di punti\\e centrolinea};
+\foreach \a/\b in {json/poly,poly/curve,curve/pt}
+ \draw[-{Latex},thick,teal] (\a)--(\b);
+\end{tikzpicture}
+\end{center}
+\vspace{4mm}
+\begin{itemize}
+\item Il loader mantiene immagini unlabeled anche con zero annotazioni.
+\item Il mapper espone gli stessi campi di testo e geometria per crop vuoti.
+\item Priorità alla compatibilità con detector e checkpoint a 96 classi.
+\end{itemize}
+\end{frame}
+
+\begin{frame}{Teacher e student partono dallo stesso tile}
+\begin{columns}[T,onlytextwidth]
+\column{.49\textwidth}
+\begin{center}
+\begin{tikzpicture}[scale=.84,font=\small]
+\draw[ink,thick] (0,0) rectangle (4.6,3.8);
+\foreach \y in {.38,.72,1.08,1.42,1.80,2.14,2.48,2.84,3.18,3.5}{
+  \draw[ink!34] (.32,\y)--(4.28,\y);
+}
+\fill[teal!13] (1.42,1.03) rectangle (3.68,3.29);
+\draw[teal,very thick] (1.42,1.03) rectangle (3.68,3.29);
+\node[teal] at (2.55,2.14) {\bfseries tile 448 px};
+\node[below] at (2.3,-.1) {Crop prima delle augmentation};
+\end{tikzpicture}
+\end{center}
+\column{.48\textwidth}
+\begin{itemize}
+\item Weak per il teacher, strong per lo student.
+\item Resize registrato dalle dimensioni effettive.
+\item Esclusione dei candidati ai bordi interni.
+\end{itemize}
+\[
+p_s=M_s M_w^{-1} p_w
+\]
+{\small In inferenza overlap del 25\%, traslazione in pagina e NMS poligonale a IoU 0,5.}
+\end{columns}
+\end{frame}
+
+\begin{frame}{La supervisione usa i contorni affidabili}
+\begin{itemize}
+\item La regressione punto-a-punto ammette contorni auto-intersecanti.
+\item La maschera \texttt{bd\_valid} esclude la loss sul bordo invalido.
+\item SCI usa peso geometrico neutro in quei match. Il testo passa dal filtro CTC.
+\end{itemize}
+\vspace{3mm}
+\begin{block}{Configurazione del risultato finale}
+\begin{tabular}{@{}ll@{}}
+Soglie detection / CTC & 0,6 / 0,7 \\
+Peso finale SSL & 0,5 dopo la rampa \\
+Peso no-object unlabeled & 0,1 \\
+Cap hard mining & $4\times$
+\end{tabular}
+\end{block}
+\end{frame}
+
+\begin{frame}{Inferenza tiled e correzione della misura}
+\begin{columns}[T,onlytextwidth]
+\column{.48\textwidth}
+\begin{block}{Ground truth}
+32.952 trascrizioni vuote impostate come
+\texttt{\#\#\#} e ignorate dall'evaluator.
+\end{block}
+\column{.46\textwidth}
+\begin{block}{Predizioni}
+Coordinate float. Il match None-E2E richiede IoU \(>0{,}5\)
+e testo corretto senza lessico.
+\end{block}
+\end{columns}
+\vspace{6mm}
+{\Large\textbf{0,2366 $\rightarrow$ 0,2677}}\\[1mm]
+Stesse predizioni supervised @1999, con GT corretto e float.
+
+\vspace{3mm}
+{\small\color{muted} Punteggio word-level sulla validation HierText interna.}
+\end{frame}
+
+\begin{frame}{Il trainer 1:2 distribuisce il lavoro in memoria}
+\begin{center}
+\begin{tikzpicture}[node distance=5mm,font=\small,
+ phase/.style={draw=teal,rounded corners=2pt,fill=soft,minimum height=13mm,text width=25mm,align=center}]
+\node[phase] (sup) {Backward\\supervised};
+\node[phase,right=of sup] (one) {Backward SSL\\tile unlabeled A};
+\node[phase,right=of one] (two) {Backward SSL\\tile unlabeled B};
+\node[phase,right=of two] (opt) {Step unico\\AMP / AdamW};
+\foreach \a/\b in {sup/one,one/two,two/opt}
+  \draw[-{Latex},teal,thick] (\a)--(\b);
+\end{tikzpicture}
+\end{center}
+\vspace{2mm}
+\[
+L_s+\frac{\lambda}{2}\bigl(L_{u,A}+L_{u,B}\bigr)
+\]
+\begin{itemize}
+\item Due pagine diverse. Un unico aggiornamento dei pesi.
+\item Ripresa dallo stesso stato a 6k. Picco di 4.056 MiB su RTX 3070.
+\item Rapporto 1:2 già presente in alcuni config del paper.
+\end{itemize}
+\end{frame}
+
+\begin{frame}{Risultati con tiling, teacher a 20k}
+\centering
+\renewcommand{\arraystretch}{1.45}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Configurazione & H det. & P E2E & R E2E & H E2E \\
+\midrule
+Supervised & 81,48 & 63,99 & 51,94 & 57,34\\
+SemiETS 1:1, $T_D=0{,}4$ & 81,47 & 57,37 & 54,76 & 56,03\\
+SemiETS 1:1, $T_D=0{,}6$ & 80,40 & 70,62 & 52,25 & 60,06\\
+SemiETS 1:2, $T_D=0{,}6$ & 80,21 & 71,32 & 52,36 & \textbf{60,39}\\
+\bottomrule
+\end{tabular}
+\vspace{5mm}
+
+\begin{beamercolorbox}[sep=2.8mm,wd=0.88\textwidth]{block body}
+\centering
+\textbf{+3,05 punti} sul supervised \qquad
+\textbf{+0,33 punti} su SemiETS 1:1
+\end{beamercolorbox}
+\vspace{2mm}
+{\scriptsize\color{muted} Metriche in percentuale. Stessi split, teacher EMA e protocollo di valutazione.}
+\end{frame}
+
+\begin{frame}{Dove le altre prove hanno perso terreno}
+\begin{tabularx}{\textwidth}{@{}p{.34\textwidth}rX@{}}
+\toprule
+Prova & H E2E & Osservazione \\
+\midrule
+$T_D=0{,}7$ fino a @30k & 0,5608 & Sale la precisione, cala il recall. \\
+Pesi per confidenza fino a @25k & 0,6007 & Incremento di 0,01 punti. \\
+Dual-confidence da zero @20k & 0,5882 & Più match, ma le parole aggiuntive sono spesso trascritte male. \\
+Accordo CTC su 64 tile & -- & 10 testi corretti recuperati, +1,9\% sulla fascia alta. \\
+\bottomrule
+\end{tabularx}
+\vspace{6mm}
+\begin{block}{Evidenza dalla prova a due viste}
+La precisione dei candidati intermedi filtrati sale al 71,4\%.
+I testi recuperati sono troppo pochi per proseguire con un nuovo training.
+\end{block}
+\end{frame}
+
+\begin{frame}{Interpretazione del guadagno}
+\begin{columns}[T,onlytextwidth]
+\column{.50\textwidth}
+\begin{block}{Cosa è misurato}
+\begin{itemize}
+\item La correzione di GT e float sullo stesso output.
+\item Il confronto con un supervised che usa lo stesso tiling.
+\item L'incremento end-to-end con SemiETS 1:2.
+\end{itemize}
+\end{block}
+\column{.45\textwidth}
+\begin{block}{Limiti del confronto}
+\begin{itemize}
+\item Un seed e uno split.
+\item Soglie scelte usando la validation.
+\item Metrica word-level interna.
+\end{itemize}
+\end{block}
+\end{columns}
+\vspace{3mm}
+{\small Il paper riporta +13,2 punti su Total-Text e +23,4 su CTW1500 nel confronto supervised/SemiETS allo 0,5\%, None. I dataset e le condizioni di valutazione differiscono.}
+\end{frame}
+
+\begin{frame}{Conclusione}
+{\Large\bfseries SemiETS funziona su HierText con una pipeline a tile coerente tra training e inferenza.}
+\vspace{4mm}
+\begin{itemize}
+\item Conversione per parola, crop comune e coordinate registrate.
+\item Pseudo-boundary controllate e aggiornamento sequenziale.
+\item \textbf{0,6039 None-E2E H}, con 41 immagini etichettate.
+\end{itemize}
+\vspace{5mm}
+{\small\color{muted} Codice, README, comandi di replica, metadati con hash e relazione accompagnano il risultato.}
+\end{frame}
+
+\begin{frame}{Riferimenti e comandi di replica}
+\small
+\begin{itemize}
+\item Luo et al., \emph{SemiETS}, CVPR 2025, \href{https://arxiv.org/abs/2504.09966}{arXiv:2504.09966}.
+\item Long et al., \emph{Towards End-to-End Unified Scene Text Detection and Layout Analysis}, CVPR 2022, \href{https://arxiv.org/abs/2203.15143}{arXiv:2203.15143}.
+\item Riferimento del codice upstream \texttt{DrLuo/SemiETS@fe1bf7e}.
+\end{itemize}
+\vspace{4mm}
+\begin{block}{Dallo stato @6k alla valutazione}
+\footnotesize
+\texttt{bash tools/reproduce\_hiertext.sh train-ratio12 semi6k.pth runs/ratio12}\\[1.2mm]
+\texttt{bash tools/reproduce\_hiertext.sh eval runs/ratio12/model\_final.pth runs/eval}
+\end{block}
+\end{frame}
+\end{document}
