@@ -1,0 +1,13 @@
+_BASE_: "SemiETS_0.5s_tile_aware_td06_20k_resume.yaml"
+
+SOLVER:
+  IMS_PER_BATCH: 3
+  SOURCE_RATIO: (1, 2)
+  CHECKPOINT_PERIOD: 2000
+
+SSL:
+  SPLIT_BACKWARD: True
+  SPLIT_UNSUPERVISED_TILES: True
+  CLEAR_CUDA_CACHE_AT_WARMUP: True
+
+OUTPUT_DIR: "output/R50/hiertext/Finetune/semi_0.5s/tile_aware_td06_ratio12_seed42_20k_from6k_20261125"

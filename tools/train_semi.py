@@ -17,6 +17,8 @@ You may want to write your own script with your datasets and other customization
 
 import logging
 import os
+import gc
+import time
 from collections import OrderedDict
 from typing import Any, Dict, List, Set
 import torch
@@ -32,7 +34,8 @@ import detectron2.utils.comm as comm
 from detectron2.data import MetadataCatalog, build_detection_test_loader
 from adet.data.semi_build import build_semi_detection_train_loader
 from detectron2.engine import DefaultTrainer, default_argument_parser, default_setup, hooks, launch, create_ddp_model
-from detectron2.utils.events import EventStorage
+from detectron2.engine.train_loop import AMPTrainer
+from detectron2.utils.events import EventStorage, get_event_storage
 from detectron2.evaluation import (
     COCOEvaluator,
     COCOPanopticEvaluator,
@@ -47,14 +50,157 @@ from detectron2.modeling import GeneralizedRCNNWithTTA
 from detectron2.utils.logger import setup_logger
 
 from adet.data.dataset_mapper import DatasetMapperWithBasis, DatasetMapperForSSL, MultiBranchDatasetMapper,MultiBranchPseudoDatasetMapper
+from adet.data.hiertext_tiling import build_tiled_test_loader
 from adet.config import get_cfg, get_cfg_semi
 from adet.checkpoint import AdetCheckpointer
 from adet.evaluation import TextEvaluator
-from adet.modeling import swin, vitae_v2
+
 from adet.utils.hooks import MeanTeacher, StepRecord
 from adet.modeling.utils.build_semi import build_semi_wrapper
 import torch.multiprocessing
 torch.multiprocessing.set_sharing_strategy('file_system')
+
+
+class SplitBackwardAMPTrainer(AMPTrainer):
+    """AMP trainer that frees the supervised graph before the SSL forward.
+
+    Both losses are scaled and accumulated into the same gradients, followed
+    by exactly one optimizer step. This is mathematically equivalent to a
+    backward on their sum, apart from floating-point accumulation order, but
+    substantially reduces peak activation memory.
+    """
+
+    def __init__(self, model, data_loader, optimizer, grad_scaler=None,
+                 clear_cache_at_transition=False, split_unsupervised_tiles=False):
+        super().__init__(model, data_loader, optimizer, grad_scaler=grad_scaler)
+        self.clear_cache_at_transition = clear_cache_at_transition
+        self.split_unsupervised_tiles = split_unsupervised_tiles
+        self._transition_cache_cleared = False
+
+    @staticmethod
+    def _unwrap_model(model):
+        return model.module if isinstance(model, DistributedDataParallel) else model
+
+    @staticmethod
+    def _loss_sum(loss_dict):
+        if isinstance(loss_dict, torch.Tensor):
+            return loss_dict, {"total_loss": loss_dict}
+        if not loss_dict:
+            return None, {}
+        return sum(loss_dict.values()), loss_dict
+
+    @staticmethod
+    def _detached(loss_dict):
+        return {
+            name: value.detach() if isinstance(value, torch.Tensor) else value
+            for name, value in loss_dict.items()
+        }
+
+    def _clear_transition_cache_once(self, core_model):
+        if (
+            not self.clear_cache_at_transition
+            or self._transition_cache_cleared
+            or core_model.curr_step < core_model.label_warm_up
+        ):
+            return
+
+        torch.cuda.synchronize()
+        before_allocated = torch.cuda.memory_allocated() / (1024.0 ** 2)
+        before_reserved = torch.cuda.memory_reserved() / (1024.0 ** 2)
+        gc.collect()
+        torch.cuda.empty_cache()
+        after_allocated = torch.cuda.memory_allocated() / (1024.0 ** 2)
+        after_reserved = torch.cuda.memory_reserved() / (1024.0 ** 2)
+        self._transition_cache_cleared = True
+
+        storage = get_event_storage()
+        storage.put_scalar(
+            "cuda/post_sup_allocated_mb", after_allocated, smoothing_hint=False
+        )
+        storage.put_scalar(
+            "cuda/post_sup_reserved_mb_before", before_reserved, smoothing_hint=False
+        )
+        storage.put_scalar(
+            "cuda/post_sup_reserved_mb_after", after_reserved, smoothing_hint=False
+        )
+        logging.getLogger(__name__).info(
+            "CUDA cache after split supervised backward at step %d: "
+            "allocated %.1f->%.1f MiB, reserved %.1f->%.1f MiB",
+            core_model.curr_step,
+            before_allocated,
+            after_allocated,
+            before_reserved,
+            after_reserved,
+        )
+
+    def _next_batch(self):
+        if not self.split_unsupervised_tiles:
+            data = next(self._data_loader_iter)
+            return data, [data]
+
+        for _ in range(32):
+            data = next(self._data_loader_iter)
+            unlabeled = [sample for sample in data if sample["semi"] == "unsup"]
+            if not unlabeled:
+                raise ValueError("Split SSL requires an unlabeled sample in each batch")
+            page_ids = {sample["weak"]["image_id"] for sample in unlabeled}
+            if len(page_ids) == len(unlabeled):
+                return data, [[sample] for sample in unlabeled]
+        raise RuntimeError("Could not draw an SSL batch with distinct unlabeled pages")
+
+    def run_step(self):
+        assert self.model.training, "[SplitBackwardAMPTrainer] model is not training"
+        assert torch.cuda.is_available(), "AMP split backward requires CUDA"
+        from torch.cuda.amp import autocast
+
+        start = time.perf_counter()
+        data, unsupervised_batches = self._next_batch()
+        data_time = time.perf_counter() - start
+        core_model = self._unwrap_model(self.model)
+        run_unsupervised = core_model.curr_step >= core_model.label_warm_up
+        metrics = {}
+
+        self.optimizer.zero_grad()
+
+        with autocast():
+            supervised_output = self.model(data, ssl_phase="supervised")
+            supervised_loss, supervised_dict = self._loss_sum(supervised_output)
+        if supervised_loss is not None:
+            self.grad_scaler.scale(supervised_loss).backward()
+        metrics.update(self._detached(supervised_dict))
+        del supervised_output, supervised_loss, supervised_dict
+
+        if run_unsupervised:
+            self._clear_transition_cache_once(core_model)
+            tile_weight = 1.0 / len(unsupervised_batches)
+            text_candidates = 0
+            for unsupervised_batch in unsupervised_batches:
+                with autocast():
+                    unsupervised_output = self.model(
+                        unsupervised_batch, ssl_phase="unsupervised"
+                    )
+                    unsupervised_loss, unsupervised_dict = self._loss_sum(
+                        unsupervised_output
+                    )
+                if unsupervised_loss is not None:
+                    self.grad_scaler.scale(unsupervised_loss * tile_weight).backward()
+                for name, value in self._detached(unsupervised_dict).items():
+                    if name not in metrics:
+                        metrics[name] = 0.0
+                    metrics[name] += value * tile_weight
+                if self.split_unsupervised_tiles:
+                    text_candidates += get_event_storage().history(
+                        "ssl/pseudo_text_candidates"
+                    ).latest()
+                del unsupervised_output, unsupervised_loss, unsupervised_dict
+            if self.split_unsupervised_tiles:
+                storage = get_event_storage()
+                storage.put_scalar("ssl/unlabeled_tiles_per_step", len(unsupervised_batches))
+                storage.put_scalar("ssl/pseudo_text_candidates_per_step", text_candidates)
+
+        self._write_metrics(metrics, data_time)
+        self.grad_scaler.step(self.optimizer)
+        self.grad_scaler.update()
 
 class SemiTrainer(DefaultTrainer):
     """
@@ -67,14 +213,31 @@ class SemiTrainer(DefaultTrainer):
         Args:
             cfg (CfgNode):
         """
+        if cfg.SSL.SPLIT_UNSUPERVISED_TILES and (
+            not cfg.SSL.SPLIT_BACKWARD or comm.get_world_size() != 1
+        ):
+            raise ValueError("SSL.SPLIT_UNSUPERVISED_TILES requires split backward on one GPU")
         super().__init__(cfg)
 
         # Support find_unused_parameters.
-        model = self._trainer.model
+        base_trainer = self._trainer
+        model = base_trainer.model
         model = model.module if isinstance(model, DistributedDataParallel) else model
 
         model = create_ddp_model(model, broadcast_buffers=False, find_unused_parameters=cfg.SOLVER.FIND_UNUSED_PARAMETERS)
-        self._trainer.model = model
+        if cfg.SSL.SPLIT_BACKWARD:
+            if not cfg.SOLVER.AMP.ENABLED:
+                raise ValueError("SSL.SPLIT_BACKWARD currently requires SOLVER.AMP.ENABLED")
+            self._trainer = SplitBackwardAMPTrainer(
+                model,
+                base_trainer.data_loader,
+                base_trainer.optimizer,
+                grad_scaler=base_trainer.grad_scaler,
+                clear_cache_at_transition=cfg.SSL.CLEAR_CUDA_CACHE_AT_WARMUP,
+                split_unsupervised_tiles=cfg.SSL.SPLIT_UNSUPERVISED_TILES,
+            )
+        else:
+            self._trainer.model = model
 
     def build_hooks(self):
         """
@@ -195,6 +358,9 @@ class SemiTrainer(DefaultTrainer):
         Overwrite it if you'd like a different data loader.
         """
         mapper = DatasetMapperWithBasis(cfg, False)
+        tiled_loader = build_tiled_test_loader(cfg, dataset_name, mapper)
+        if tiled_loader is not None:
+            return tiled_loader
         return build_detection_test_loader(cfg, dataset_name, mapper=mapper)
 
     @classmethod
@@ -237,6 +403,9 @@ class SemiTrainer(DefaultTrainer):
             )
         if len(evaluator_list) == 1:
             return evaluator_list[0]
+
+        if "hiertext" in dataset_name:
+            return TextEvaluator(dataset_name, cfg, True, output_folder)
         return DatasetEvaluators(evaluator_list)
 
     @classmethod

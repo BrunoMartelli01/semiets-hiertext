@@ -1,11 +1,15 @@
+import gc
+import logging
+
 import numpy as np
 import torch
 from torch import nn
 from detectron2.modeling.meta_arch.build import META_ARCH_REGISTRY
 from detectron2.structures import ImageList, Instances
+from detectron2.utils.events import get_event_storage
 from adet.modeling.model.losses import SetAdaptiveO2MCriterionSemi
 from adet.modeling.model.matcher import CtrlPointCost, build_all_matcher_semi, DetectionCost
-from adet.utils.polygon_utils import SPOTTING_NMS
+from adet.utils.polygon_utils import SPOTTING_NMS, boundary_validity_mask
 
 import pickle
 from .semi_text_spotter import MultiStreamSpotter
@@ -38,10 +42,23 @@ class SemiETSTextSpotter(MultiStreamSpotter):
         if self.train_cfg is not None:
             self.freeze("teacher")
             self.unsup_weight = self.train_cfg.UNSUP_WEIGHT
+            self.unsup_weight_start = self.train_cfg.UNSUP_WEIGHT_START
+            self.unsup_weight_ramp_iters = self.train_cfg.UNSUP_WEIGHT_RAMP_ITERS
             self.inference_on = self.train_cfg.INFERENCE_ON
             self.label_warm_up = self.train_cfg.WARM_UP
             self.stage_warm_up = self.train_cfg.STAGE_WARM_UP
             self.decoder_only = self.train_cfg.DECODER_ONLY
+            self.filter_invalid_pseudo_geometry = self.train_cfg.FILTER_INVALID_PSEUDO_GEOMETRY
+            self.mask_invalid_pseudo_boundary_loss = self.train_cfg.MASK_INVALID_PSEUDO_BOUNDARY_LOSS
+            self.skip_empty_pseudo_batch = self.train_cfg.SKIP_EMPTY_PSEUDO_BATCH
+            self.pseudo_confidence_weighting = self.train_cfg.PSEUDO_CONFIDENCE_WEIGHTING
+            self.pseudo_confidence_weight_min = self.train_cfg.PSEUDO_CONFIDENCE_WEIGHT_MIN
+            self.pseudo_confidence_full_score = self.train_cfg.PSEUDO_CONFIDENCE_FULL_SCORE
+            self.pseudo_recognition_confidence_weighting = self.train_cfg.PSEUDO_RECOGNITION_CONFIDENCE_WEIGHTING
+            self.pseudo_recognition_confidence_weight_min = self.train_cfg.PSEUDO_RECOGNITION_CONFIDENCE_WEIGHT_MIN
+            self.pseudo_recognition_confidence_full_score = self.train_cfg.PSEUDO_RECOGNITION_CONFIDENCE_FULL_SCORE
+            self.clear_cuda_cache_at_warmup = self.train_cfg.CLEAR_CUDA_CACHE_AT_WARMUP
+            self._warmup_cuda_cache_cleared = False
 
 
         self.to(self.device)
@@ -154,6 +171,15 @@ class SemiETSTextSpotter(MultiStreamSpotter):
             rec_adaptive_type= loss_cfg.REC_ADAPTIVE_TYPE,
             use_task_specific_matcher=self.train_cfg.USE_SEPERATE_MATCHER,
             precise_teacher= loss_cfg.PRECISE_TEACHER,
+            pseudo_no_object_weight=self.train_cfg.PSEUDO_NO_OBJECT_WEIGHT,
+            skip_empty_pseudo_batch=self.train_cfg.SKIP_EMPTY_PSEUDO_BATCH,
+            pseudo_confidence_weighting=self.train_cfg.PSEUDO_CONFIDENCE_WEIGHTING,
+            pseudo_confidence_weight_min=self.train_cfg.PSEUDO_CONFIDENCE_WEIGHT_MIN,
+            pseudo_confidence_full_score=self.train_cfg.PSEUDO_CONFIDENCE_FULL_SCORE,
+            pseudo_recognition_confidence_weighting=self.train_cfg.PSEUDO_RECOGNITION_CONFIDENCE_WEIGHTING,
+            pseudo_recognition_confidence_weight_min=self.train_cfg.PSEUDO_RECOGNITION_CONFIDENCE_WEIGHT_MIN,
+            pseudo_recognition_confidence_full_score=self.train_cfg.PSEUDO_RECOGNITION_CONFIDENCE_FULL_SCORE,
+            hard_mining_max=loss_cfg.HARD_MINING_MAX,
         )
         self.criterion.ctc_decoder = self.ctc_decoder
         self.criterion.voc_size = self.voc_size
@@ -170,13 +196,15 @@ class SemiETSTextSpotter(MultiStreamSpotter):
         self.use_sup_o2m = cfg.MODEL.TRANSFORMER.LOSS.USE_SUP_O2M
 
 
-    def forward(self, batched_inputs):
+    def forward(self, batched_inputs, ssl_phase=None):
         """
         Forward logic of the model, unsupervised training mode.
         """
         if self.training:
-            return self.forward_train(batched_inputs)
+            return self.forward_train(batched_inputs, ssl_phase=ssl_phase)
         else:
+            if ssl_phase is not None:
+                raise ValueError("ssl_phase is only valid during training")
             return self.forward_test(batched_inputs)
 
 
@@ -190,12 +218,22 @@ class SemiETSTextSpotter(MultiStreamSpotter):
 
 
 
-    def forward_train(self, batched_inputs):
+    def forward_train(self, batched_inputs, ssl_phase=None):
         """
         Forward logic of the model, containing 2 steps:
             - 1. forward the labeled data
             - 2. forward the unlabeled data
         """
+
+        if ssl_phase not in (None, "supervised", "unsupervised"):
+            raise ValueError("Unknown SSL phase: {}".format(ssl_phase))
+
+        # The first SSL/O2M step roughly doubles the live activation graph. A
+        # long supervised-only warm-up can leave enough inactive, fragmented
+        # allocator blocks to fail that transition on 8 GiB GPUs. The opt-in
+        # reset happens before either graph for this step is created.
+        if ssl_phase != "unsupervised":
+            self._maybe_clear_cuda_cache_at_warmup()
 
         # split the batched inputs for teacher and student
         input_dict = self.split_ssl_batch(batched_inputs)
@@ -212,24 +250,122 @@ class SemiETSTextSpotter(MultiStreamSpotter):
                 self.teacher.use_o2m = False
 
         loss = {}
+
         # forward the labeled data
-        if 'sup' in input_dict:
+        if ssl_phase in (None, "supervised") and 'sup' in input_dict:
             label_loss_dict = self.student.forward(input_dict['sup'])
             loss.update(add_prefix(label_loss_dict, 'sup'))
 
         # forward the unlabeled data
-        if self.curr_step >= self.label_warm_up:
+        if ssl_phase in (None, "unsupervised") and self.curr_step >= self.label_warm_up:
             if "unsup_student" in input_dict:
                 input_teacher = input_dict['unsup_teacher']
                 input_student = input_dict['unsup_student']
 
                 unlabel_loss_dict = self.forward_unlabeled(input_teacher, input_student)
 
-                unlabel_loss_dict = weighted_loss(unlabel_loss_dict, self.unsup_weight)
+                unsup_weight = self._current_unsup_weight()
+                get_event_storage().put_scalar("ssl/unsup_weight", unsup_weight)
+                unlabel_loss_dict = weighted_loss(unlabel_loss_dict, unsup_weight)
 
                 loss.update(add_prefix(unlabel_loss_dict, 'unsup'))
 
         return loss
+
+    def _cuda_memory_snapshot_mb(self):
+        """Return allocator/device memory for transition diagnostics."""
+
+        device = self.device
+        allocated = torch.cuda.memory_allocated(device) / (1024.0 ** 2)
+        reserved = torch.cuda.memory_reserved(device) / (1024.0 ** 2)
+        total = torch.cuda.get_device_properties(device).total_memory / (1024.0 ** 2)
+        return {
+            "allocated_mb": allocated,
+            "reserved_mb": reserved,
+            "inactive_reserved_mb": max(0.0, reserved - allocated),
+            "total_mb": total,
+        }
+
+    def _maybe_clear_cuda_cache_at_warmup(self):
+        """Clear inactive CUDA blocks once, immediately before SSL starts."""
+
+        if (
+            not self.clear_cuda_cache_at_warmup
+            or self._warmup_cuda_cache_cleared
+            or self.curr_step < self.label_warm_up
+            or self.device.type != "cuda"
+            or not torch.cuda.is_available()
+        ):
+            return False
+
+        torch.cuda.synchronize(self.device)
+        before = self._cuda_memory_snapshot_mb()
+        gc.collect()
+        torch.cuda.empty_cache()
+        after = self._cuda_memory_snapshot_mb()
+        self._warmup_cuda_cache_cleared = True
+
+        storage = get_event_storage()
+        storage.put_scalar("cuda/warmup_cache_reset", 1.0, smoothing_hint=False)
+        for phase, snapshot in (("before", before), ("after", after)):
+            for name, value in snapshot.items():
+                storage.put_scalar(
+                    "cuda/warmup_{}_{}".format(name, phase),
+                    value,
+                    smoothing_hint=False,
+                )
+
+        logging.getLogger(__name__).info(
+            "CUDA warm-up cache reset at step %d: "
+            "allocated %.1f->%.1f MiB, reserved %.1f->%.1f MiB, "
+            "inactive-reserved %.1f->%.1f MiB",
+            self.curr_step,
+            before["allocated_mb"],
+            after["allocated_mb"],
+            before["reserved_mb"],
+            after["reserved_mb"],
+            before["inactive_reserved_mb"],
+            after["inactive_reserved_mb"],
+        )
+        return True
+
+    def _current_unsup_weight(self):
+        """Linearly ramp SSL after the supervised-only warm-up."""
+
+        if self.unsup_weight_ramp_iters <= 0:
+            return float(self.unsup_weight)
+        progress = (self.curr_step - self.label_warm_up) / float(
+            self.unsup_weight_ramp_iters
+        )
+        progress = max(0.0, min(1.0, progress))
+        return float(
+            self.unsup_weight_start
+            + progress * (self.unsup_weight - self.unsup_weight_start)
+        )
+
+    def _pseudo_confidence_weights_from_scores(self, scores):
+        """Map accepted detection scores to conservative pseudo-loss weights."""
+
+        if not self.pseudo_confidence_weighting:
+            return torch.ones_like(scores)
+        minimum = float(self.pseudo_confidence_weight_min)
+        threshold = float(self.train_cfg.PSEUDO_LABEL_INITIAL_SCORE_THR)
+        full_score = max(float(self.pseudo_confidence_full_score), threshold + 1e-6)
+        progress = ((scores - threshold) / (full_score - threshold)).clamp(0.0, 1.0)
+        return minimum + (1.0 - minimum) * progress
+
+    def _pseudo_recognition_weights_from_scores(self, scores):
+        """Map accepted CTC scores to conservative pseudo-text weights."""
+
+        if not self.pseudo_recognition_confidence_weighting:
+            return torch.ones_like(scores)
+        minimum = float(self.pseudo_recognition_confidence_weight_min)
+        threshold = float(self.train_cfg.PSEUDO_LABEL_FINAL_SCORE_THR)
+        full_score = max(
+            float(self.pseudo_recognition_confidence_full_score), threshold + 1e-6
+        )
+        progress = ((scores - threshold) / (full_score - threshold)).clamp(0.0, 1.0)
+        return minimum + (1.0 - minimum) * progress
 
     def forward_unlabeled(self, input_teacher, input_student):
         ''' pseudo label generation and consistency loss calculation'''
@@ -239,6 +375,50 @@ class SemiETSTextSpotter(MultiStreamSpotter):
         with torch.no_grad():
             # 1. get pseudo bbox from the weak augmented images
             teacher_info = self.extract_teacher_info(input_teacher)
+
+        pseudo_scores = [
+            target['scores'] for target in teacher_info['pseudo_labels']
+            if 'scores' in target
+        ]
+        pseudo_count = sum(int(scores.numel()) for scores in pseudo_scores)
+        storage = get_event_storage()
+        storage.put_scalar("ssl/pseudo_count", float(pseudo_count))
+        storage.put_scalar("ssl/zero_pseudo_batch", float(pseudo_count == 0))
+        text_candidates = 0
+        if pseudo_count > 0:
+            all_scores = torch.cat(pseudo_scores)
+            all_weights = self._pseudo_confidence_weights_from_scores(all_scores)
+            storage.put_scalar("ssl/pseudo_score_mean", float(all_scores.mean()))
+            storage.put_scalar("ssl/pseudo_weight_mean", float(all_weights.mean()))
+            pseudo_ctc_scores = [
+                target['ctc_scores'] for target in teacher_info['pseudo_labels']
+                if 'ctc_scores' in target and target['ctc_scores'].numel() > 0
+            ]
+            if pseudo_ctc_scores:
+                all_ctc_scores = torch.cat(pseudo_ctc_scores)
+                text_candidates = int(
+                    (all_ctc_scores > self.train_cfg.PSEUDO_LABEL_FINAL_SCORE_THR).sum()
+                )
+                all_text_weights = self._pseudo_recognition_weights_from_scores(
+                    all_ctc_scores
+                )
+                storage.put_scalar(
+                    "ssl/pseudo_ctc_score_mean", float(all_ctc_scores.mean())
+                )
+                storage.put_scalar(
+                    "ssl/pseudo_text_weight_mean", float(all_text_weights.mean())
+                )
+            else:
+                storage.put_scalar("ssl/pseudo_ctc_score_mean", 0.0)
+                storage.put_scalar("ssl/pseudo_text_weight_mean", 0.0)
+        else:
+            storage.put_scalar("ssl/pseudo_score_mean", 0.0)
+            storage.put_scalar("ssl/pseudo_weight_mean", 0.0)
+            storage.put_scalar("ssl/pseudo_ctc_score_mean", 0.0)
+            storage.put_scalar("ssl/pseudo_text_weight_mean", 0.0)
+        storage.put_scalar("ssl/pseudo_text_candidates", text_candidates)
+        if pseudo_count == 0 and self.skip_empty_pseudo_batch:
+            return {}
 
         # 2. get the prediction from the strong augmented images
         student_info = self.extract_student_info(input_student)
@@ -322,6 +502,36 @@ class SemiETSTextSpotter(MultiStreamSpotter):
                 bd = bd[selector]
                 scores_per_point = scores_per_point[selector]
 
+                boundary_valid = None
+                if self.filter_invalid_pseudo_geometry or self.mask_invalid_pseudo_boundary_loss:
+                    boundary_valid = boundary_validity_mask(bd)
+                if self.filter_invalid_pseudo_geometry:
+                    selector = boundary_valid
+                    scores_per_image = scores_per_image[selector]
+                    labels_per_image = labels_per_image[selector]
+                    ctrl_point_per_image = ctrl_point_per_image[selector]
+                    ctrl_point_text_per_image = ctrl_point_text_per_image[selector]
+                    bd = bd[selector]
+                    scores_per_point = scores_per_point[selector]
+                    boundary_valid = boundary_valid[selector]
+
+                if len(bd) == 0:
+                    result = Instances(image_size)
+                    result.scores = scores_per_image
+                    result.point_scores = scores_per_point
+                    result.pred_classes = labels_per_image
+                    result.rec_scores = ctrl_point_text_per_image
+                    result.ctrl_points = ctrl_point_per_image.flatten(1)
+                    result.recs = torch.empty(
+                        (0, self.num_points), dtype=torch.long, device=bd.device
+                    )
+                    result.ctc_scores = scores_per_image.new_empty((0,))
+                    result.bd = bd
+                    if self.mask_invalid_pseudo_boundary_loss:
+                        result.bd_valid = boundary_valid
+                    results.append(result)
+                    continue
+
 
                 beam_results, beam_scores, _, out_lens = self.ctc_decoder.decode(ctrl_point_text_per_image)
                 _, text_pred = ctrl_point_text_per_image.topk(1)
@@ -363,6 +573,8 @@ class SemiETSTextSpotter(MultiStreamSpotter):
                     scores_per_point = scores_per_point[selector]
                     result_ctc_score = result_ctc_score[selector]
                     recs = recs[selector]
+                    if boundary_valid is not None:
+                        boundary_valid = boundary_valid[selector]
                 ###############################################################
 
                 result = Instances(image_size)
@@ -379,6 +591,8 @@ class SemiETSTextSpotter(MultiStreamSpotter):
                 bd[..., 0::2] *= image_size[1]
                 bd[..., 1::2] *= image_size[0]
                 result.bd = bd
+                if self.mask_invalid_pseudo_boundary_loss:
+                    result.bd_valid = boundary_valid
 
                 results.append(result)
 
@@ -458,6 +672,35 @@ class SemiETSTextSpotter(MultiStreamSpotter):
                 ctrl_point_text_per_image = ctrl_point_text_per_image[selector]
                 bd = bd[selector]
                 scores_per_point = scores_per_point[selector]
+                boundary_valid = None
+                if self.filter_invalid_pseudo_geometry or self.mask_invalid_pseudo_boundary_loss:
+                    boundary_valid = boundary_validity_mask(bd)
+                if self.filter_invalid_pseudo_geometry:
+                    selector = boundary_valid
+                    scores_per_image = scores_per_image[selector]
+                    labels_per_image = labels_per_image[selector]
+                    ctrl_point_per_image = ctrl_point_per_image[selector]
+                    ctrl_point_text_per_image = ctrl_point_text_per_image[selector]
+                    bd = bd[selector]
+                    scores_per_point = scores_per_point[selector]
+                    boundary_valid = boundary_valid[selector]
+                if len(bd) == 0:
+                    result = Instances(image_size)
+                    result.scores = scores_per_image
+                    result.point_scores = scores_per_point
+                    result.pred_classes = labels_per_image
+                    result.rec_scores = ctrl_point_text_per_image
+                    result.ctrl_points = ctrl_point_per_image.flatten(1)
+                    result.recs = torch.empty(
+                        (0, self.num_points), dtype=torch.long, device=bd.device
+                    )
+                    result.ctc_scores = scores_per_image.new_empty((0,))
+                    result.bd = bd
+                    result.uncertainty = scores_per_image.new_empty((0,))
+                    if self.mask_invalid_pseudo_boundary_loss:
+                        result.bd_valid = boundary_valid
+                    results.append(result)
+                    continue
                 ################################################################
 
                 text_logits = ctrl_point_text_per_image
@@ -519,6 +762,8 @@ class SemiETSTextSpotter(MultiStreamSpotter):
                     result_ctc_score = result_ctc_score[selector]
                     recs = recs[selector]
                     instance_total_uncertainty= instance_total_uncertainty[selector]
+                    if boundary_valid is not None:
+                        boundary_valid = boundary_valid[selector]
 
                 ###############################################################
                 # filter out the empty recognition results
@@ -536,6 +781,8 @@ class SemiETSTextSpotter(MultiStreamSpotter):
                 bd[..., 0::2] *= image_size[1]
                 bd[..., 1::2] *= image_size[0]
                 result.bd = bd
+                if self.mask_invalid_pseudo_boundary_loss:
+                    result.bd_valid = boundary_valid
                 #uncertainty
                 result.uncertainty = instance_total_uncertainty
 
@@ -587,6 +834,7 @@ class SemiETSTextSpotter(MultiStreamSpotter):
             'rec_scores': (0, num_pt, self.voc_size+1),
             'recs': (0, num_pt),
             'bd': (0, num_pt, 4),
+            'bd_valid': (0),
             'dec_recs': (0, num_pt),
             'ctc_scores':(0),
             'uncertainty':(0),
@@ -670,6 +918,18 @@ class SemiETSTextSpotter(MultiStreamSpotter):
         processed_results = []
         for results_per_image, input_per_image in zip(results, batched_inputs):
             r = results_per_image
+            valid_box = input_per_image.get("tile_valid_box")
+            if valid_box is not None and len(r) > 0:
+                x0, y0, x1, y1 = [float(value) for value in valid_box]
+                xs = r.bd[..., 0::2].flatten(1)
+                ys = r.bd[..., 1::2].flatten(1)
+                keep = (
+                    (xs.min(dim=1).values >= x0)
+                    & (ys.min(dim=1).values >= y0)
+                    & (xs.max(dim=1).values <= x1)
+                    & (ys.max(dim=1).values <= y1)
+                )
+                r = r[keep]
             r.dec_recs, invalid_rec_idx = self._gen_text_pseudo(r.recs,self.voc_size)
             if len(invalid_rec_idx) > 0:
                 if len(invalid_rec_idx) == len(r):

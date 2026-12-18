@@ -16,6 +16,24 @@ metadata_pic = {
 }
 
 _PREDEFINED_SPLITS_TEXT = {
+    # HierText (word-level, 96-voc and legacy 37-voc)
+    "hiertext_train": ("hiertext/train_images", "hiertext/train_37voc.json"),
+    "hiertext_test": ("hiertext/validation_images", "hiertext/test_filtered.json"),
+    "hiertext_train_10_label": ("hiertext/train_images", "hiertext/train_37voc_10_labeled.json"),
+    "hiertext_train_10_unlabel": ("hiertext/train_images", "hiertext/train_37voc_10_unlabeled.json"),
+    "hiertext_train_96voc": ("hiertext/train_images", "hiertext/train_96voc.json"),
+    "hiertext_train_0.5_label": ("hiertext/train_images", "hiertext/train_96voc_0.5_labeled.json"),
+    "hiertext_train_0.5_unlabel": ("hiertext/train_images", "hiertext/train_96voc_0.5_unlabeled.json"),
+    "hiertext_train_0.5_v2_unlabel": ("hiertext/train_images", "hiertext/train_96voc_0.5_v2_unlabeled.json"),
+    "hiertext_train_1_label": ("hiertext/train_images", "hiertext/train_96voc_1_labeled.json"),
+    "hiertext_train_1_unlabel": ("hiertext/train_images", "hiertext/train_96voc_1_unlabeled.json"),
+    "hiertext_train_2_label": ("hiertext/train_images", "hiertext/train_96voc_2_labeled.json"),
+    "hiertext_train_2_unlabel": ("hiertext/train_images", "hiertext/train_96voc_2_unlabeled.json"),
+    "hiertext_train_5_label": ("hiertext/train_images", "hiertext/train_96voc_5_labeled.json"),
+    "hiertext_train_5_unlabel": ("hiertext/train_images", "hiertext/train_96voc_5_unlabeled.json"),
+    "hiertext_train_10_96voc_label": ("hiertext/train_images", "hiertext/train_96voc_10_labeled.json"),
+    "hiertext_train_10_96voc_unlabel": ("hiertext/train_images", "hiertext/train_96voc_10_unlabeled.json"),
+
     # 37 voc_size
     "syntext1": ("syntext1/train_images", "syntext1/annotations/train_37voc.json"),
     "syntext2": ("syntext2/train_images", "syntext2/annotations/train_37voc.json"),

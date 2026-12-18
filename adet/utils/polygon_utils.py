@@ -1,9 +1,9 @@
 import shapely
-from shapely.geometry import LinearRing,Polygon, MultiPolygon, MultiPoint,mapping
+from shapely.geometry import LinearRing, Polygon, MultiPolygon, MultiPoint, GeometryCollection, mapping
 import numpy as np
 import cv2
 from scipy.spatial import ConvexHull
-from shapely.validation import make_valid
+from shapely.validation import make_valid, make_valid as shapely_make_valid
 import torch
 from rapidfuzz import string_metric
 import matplotlib.pyplot as plt
@@ -86,13 +86,17 @@ def plot_polygons_and_iou(poly1, poly2):
 
     # Show the plot
     plt.show()
-def calculate_iou_from_bds(selected_bds,target_bds):
-    selected_target_poly = make_valid_poly(pnt_to_Polygon(selected_bds))  # 50
+
+
+def calculate_iou_from_bds(selected_bds, target_bds):
+    selected_target_poly = make_valid_poly(pnt_to_Polygon(selected_bds))
     bd_points_poly = make_valid_poly(pnt_to_Polygon(target_bds))
+
+    if selected_target_poly.is_empty or bd_points_poly.is_empty:
+        return 0.0
+
     iou = get_intersection_over_union(selected_target_poly, bd_points_poly)
     return iou
-
-
 
 def SPOTTING_NMS(bds,scs,ctcs,recs,voc_size,iou_threshold=None):
     bds = bds.cpu().numpy()
@@ -250,6 +254,29 @@ def pnt_to_Polygon(bd_pnt):
     bd_pnt = np.vstack([bd_pnt[0], bd_pnt[1][::-1]])
     return bd_pnt.tolist()
 
+
+def boundary_validity_mask(boundaries):
+    """Return a device-preserving mask for raw, simple boundary polygons.
+
+    ``boundaries`` has SemiETS shape ``[N, num_points, 4]`` where the last
+    dimension contains paired top/bottom coordinates. Invalid predictions are
+    intentionally not repaired here so self-intersecting points cannot become
+    pseudo targets.
+    """
+    device = boundaries.device if torch.is_tensor(boundaries) else None
+    values = boundaries.detach().cpu().numpy() if torch.is_tensor(boundaries) else np.asarray(boundaries)
+    valid = []
+    for boundary in values:
+        if not np.isfinite(boundary).all():
+            valid.append(False)
+            continue
+        try:
+            polygon = Polygon(pnt_to_Polygon(boundary))
+            valid.append(bool(polygon.is_valid and not polygon.is_empty and polygon.area > 0))
+        except Exception:
+            valid.append(False)
+    return torch.as_tensor(valid, dtype=torch.bool, device=device)
+
 def simplify_polygon(polygon_points, eps=1e-3, mode=1):
     polygon = Polygon(polygon_points)
 
@@ -270,23 +297,52 @@ def simplify_polygon(polygon_points, eps=1e-3, mode=1):
         return np.array(polygon_new.exterior.coords)
 
 def make_valid_poly(pts):
-    #pts -> valid Polygon
-    #1.check valid Polygon
-    pgt = Polygon(pts)
-    if not pgt.is_valid:
-        pts = simplify_polygon(pts,mode=1)
+    """Convert pts to a valid clockwise Shapely Polygon, or an empty Polygon on failure."""
+    pts = np.asarray(pts, dtype=float)
+    if pts.ndim == 3:
+        pts = pts[0]
+    if pts.ndim != 2 or pts.shape[1] != 2:
+        return Polygon()
+
+    mask_finite = np.isfinite(pts).all(axis=1)
+    pts = pts[mask_finite]
+    if pts.shape[0] < 4:
+        return Polygon()
+
+    try:
         pgt = Polygon(pts)
+    except Exception:
+        return Polygon()
+
+    if pgt.is_empty:
+        return Polygon()
 
     if not pgt.is_valid:
-        pgt = Polygon(pts).convex_hull # other-wise use convex instead, with fewer points enclosed orignial Poly
-        pts = mapping(pgt)['coordinates']
+        try:
+            pgt = shapely_make_valid(pgt)
+        except Exception:
+            try:
+                pgt = pgt.buffer(0)
+            except Exception:
+                return Polygon()
 
-    # 2.make sure the pts are clockwise.
-    pRing = LinearRing(pts)
+        if isinstance(pgt, (MultiPolygon, GeometryCollection)):
+            polys = [g for g in getattr(pgt, "geoms", []) if isinstance(g, Polygon)]
+            if polys:
+                pgt = max(polys, key=lambda g: g.area)
+            else:
+                pgt = pgt.convex_hull
+
+    if not isinstance(pgt, Polygon) or pgt.is_empty or pgt.area == 0:
+        return Polygon()
+
+    coords = list(pgt.exterior.coords)
+    if len(coords) < 4:
+        return Polygon()
+
+    pRing = LinearRing(coords)
     if pRing.is_ccw:
-        pts.reverse()
-        pRing = LinearRing(pts)
-        assert not pRing.is_ccw,"Points are not clockwise. The coordinates of bounding quadrilaterals have to be given in clockwise order. Regarding the correct interpretation of 'clockwise' remember that the image coordinate system used is the standard one, with the image origin at the upper left, the X axis extending to the right and Y axis extending downwards."
-        pgt = Polygon(pts)
+        coords.reverse()
+        pRing = LinearRing(coords)
 
-    return pgt
+    return Polygon(pRing)

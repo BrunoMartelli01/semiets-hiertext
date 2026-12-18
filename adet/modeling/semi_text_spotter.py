@@ -12,7 +12,7 @@ from detectron2.modeling import build_backbone, build_model
 from detectron2.structures import ImageList, Instances
 from adet.layers.pos_encoding import PositionalEncoding2D
 # from adet.modeling.model.losses import SetCriterion, SetAdaptiveO2MCriterionFull
-from adet.modeling.model.matcher import build_matcher, build_matcher_o2m, CtrlPointCost, build_matcher_o2m_full
+from adet.modeling.model.matcher import build_matcher, CtrlPointCost, build_matcher_o2m_full
 from adet.modeling.utils.dist_utils import concat_all_gather_with_various_shape
 
 try:

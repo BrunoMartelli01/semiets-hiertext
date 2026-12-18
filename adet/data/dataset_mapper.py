@@ -19,6 +19,8 @@ from .augmentation import RandomCropWithInstance, ResizeShortestEdgeWithRecord, 
 from .detection_utils import (annotations_to_instances, build_augmentation,
                               build_augmentation_weak, build_augmentation_strong,
                               transform_instance_annotations)
+from .hiertext_tiling import (anchor_box_fits_tile, box_is_contained,
+                              random_tile_window, valid_local_box)
 import warnings
 
 """
@@ -28,6 +30,120 @@ This file contains the default mapping that's applied to "dataset dicts".
 __all__ = ["DatasetMapperWithBasis", "DatasetMapperForSSL"]
 
 logger = logging.getLogger(__name__)
+
+
+def _apply_hiertext_training_tile(image, dataset_dict, tile_size, border_margin):
+    """Crop one common tile before labeled or weak/strong augmentations."""
+
+    original_height, original_width = image.shape[:2]
+    annotations = dataset_dict.get("annotations", [])
+    anchor_box = None
+    if annotations:
+        anchor_candidates = []
+        for annotation in annotations:
+            if annotation.get("iscrowd", 0) != 0:
+                continue
+            box = np.asarray(
+                BoxMode.convert(
+                    annotation["bbox"], annotation["bbox_mode"],
+                    BoxMode.XYXY_ABS,
+                ),
+                dtype=np.float32,
+            )
+            if anchor_box_fits_tile(
+                box, original_height, original_width, tile_size, border_margin
+            ):
+                anchor_candidates.append(box)
+
+        if anchor_candidates:
+            anchor_box = anchor_candidates[
+                int(np.random.randint(0, len(anchor_candidates)))
+            ].copy()
+
+    if anchor_box is not None:
+        anchor_box += np.asarray(
+            [-border_margin, -border_margin, border_margin, border_margin],
+            dtype=np.float32,
+        )
+        anchor_box[[0, 2]] = np.clip(anchor_box[[0, 2]], 0, original_width)
+        anchor_box[[1, 3]] = np.clip(anchor_box[[1, 3]], 0, original_height)
+    window = random_tile_window(
+        original_height, original_width, tile_size, anchor_box=anchor_box
+    )
+    x0, y0, x1, y1 = window
+    crop_height, crop_width = y1 - y0, x1 - x0
+    valid_box = valid_local_box(
+        window, original_height, original_width, border_margin
+    )
+
+    kept_annotations = []
+    crop_transform = T.CropTransform(
+        x0, y0, crop_width, crop_height,
+        orig_w=original_width, orig_h=original_height,
+    )
+    transforms = T.TransformList([crop_transform])
+    for annotation in annotations:
+        box = np.asarray(
+            BoxMode.convert(
+                annotation["bbox"], annotation["bbox_mode"], BoxMode.XYXY_ABS
+            ),
+            dtype=np.float32,
+        )
+        local_box = box - np.asarray([x0, y0, x0, y0], dtype=np.float32)
+        if box_is_contained(local_box, valid_box):
+            kept_annotations.append(
+                transform_instance_annotations(
+                    annotation, transforms, (crop_height, crop_width)
+                )
+            )
+
+    dataset_dict["annotations"] = kept_annotations
+    dataset_dict["height"] = crop_height
+    dataset_dict["width"] = crop_width
+    dataset_dict["_tile_valid_box_local"] = valid_box
+    dataset_dict["tile_x0"] = x0
+    dataset_dict["tile_y0"] = y0
+    dataset_dict["tile_x1"] = x1
+    dataset_dict["tile_y1"] = y1
+    dataset_dict["tile_original_height"] = original_height
+    dataset_dict["tile_original_width"] = original_width
+    dataset_dict["tile_border_margin"] = int(border_margin)
+    crop_matrix = np.asarray(
+        [[1.0, 0.0, -x0], [0.0, 1.0, -y0], [0.0, 0.0, 1.0]],
+        dtype=np.float32,
+    )
+    return crop_transform.apply_image(image), dataset_dict, crop_matrix
+
+
+def _apply_hiertext_inference_tile(image, dataset_dict):
+    """Apply a deterministic tile already attached to a test dataset dict."""
+
+    x0, y0 = int(dataset_dict["tile_x0"]), int(dataset_dict["tile_y0"])
+    x1, y1 = int(dataset_dict["tile_x1"]), int(dataset_dict["tile_y1"])
+    image = image[y0:y1, x0:x1]
+    dataset_dict["height"] = y1 - y0
+    dataset_dict["width"] = x1 - x0
+    return image, dataset_dict
+
+
+def _record_augmented_valid_box(dataset_dict, transforms):
+    """Map the crop-local valid region into the augmented weak/strong view."""
+
+    valid_box = dataset_dict.pop("_tile_valid_box_local", None)
+    if valid_box is None:
+        return
+    x0, y0, x1, y1 = valid_box
+    corners = np.asarray(
+        [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.float32
+    )
+    corners = transforms.apply_coords(corners)
+    dataset_dict["tile_valid_box"] = np.asarray(
+        [
+            corners[:, 0].min(), corners[:, 1].min(),
+            corners[:, 0].max(), corners[:, 1].max(),
+        ],
+        dtype=np.float32,
+    )
 
 
 def segmToRLE(segm, img_size):
@@ -87,6 +203,14 @@ class DatasetMapperWithBasis(DatasetMapper):
     def __init__(self, cfg, is_train=True):
         super().__init__(cfg, is_train)
 
+        self.hiertext_tile_enabled = bool(
+            is_train and cfg.INPUT.HIERTEXT_TILE.ENABLED
+        )
+        self.hiertext_tile_size = tuple(cfg.INPUT.HIERTEXT_TILE.SIZE)
+        self.hiertext_tile_border_margin = int(
+            cfg.INPUT.HIERTEXT_TILE.BORDER_MARGIN
+        )
+
         # Rebuild augmentations
         logger.info(
             "Rebuilding the augmentations. The previous augmentations will be overridden."
@@ -140,15 +264,27 @@ class DatasetMapperWithBasis(DatasetMapper):
             else:
                 raise e
 
+        if self.is_train and self.hiertext_tile_enabled:
+            image, dataset_dict, _ = _apply_hiertext_training_tile(
+                image,
+                dataset_dict,
+                self.hiertext_tile_size,
+                self.hiertext_tile_border_margin,
+            )
+        elif not self.is_train and "tile_x0" in dataset_dict:
+            image, dataset_dict = _apply_hiertext_inference_tile(
+                image, dataset_dict
+            )
+
         ######################################################################
         boxes = np.asarray(
             [
                 BoxMode.convert(
                     instance["bbox"], instance["bbox_mode"], BoxMode.XYXY_ABS
                 )
-                for instance in dataset_dict["annotations"]
+                for instance in dataset_dict.get("annotations", [])
             ]
-        )
+        ).reshape(-1, 4)
         ######################################################################
 
         # aug_input = T.StandardAugInput(image)
@@ -156,6 +292,7 @@ class DatasetMapperWithBasis(DatasetMapper):
 
         transforms = aug_input.apply_augmentations(self.augmentation)
         image = aug_input.image
+        dataset_dict.pop("_tile_valid_box_local", None)
 
         image_shape = image.shape[:2]  # h, w
         # Pytorch's dataloader is efficient on torch.Tensor due to shared-memory,
@@ -279,9 +416,9 @@ class DatasetMapperForSSL(DatasetMapper):
                 BoxMode.convert(
                     instance["bbox"], instance["bbox_mode"], BoxMode.XYXY_ABS
                 )
-                for instance in dataset_dict["annotations"]
+                for instance in dataset_dict.get("annotations", [])
             ]
-        )
+        ).reshape(-1, 4)
         ######################################################################
 
         # aug_input = T.StandardAugInput(image)
@@ -359,6 +496,14 @@ class MultiBranchDatasetMapper(DatasetMapper):
     def __init__(self, cfg, is_train=True):
         super().__init__(cfg, is_train)
 
+        self.hiertext_tile_enabled = bool(
+            is_train and cfg.INPUT.HIERTEXT_TILE.ENABLED
+        )
+        self.hiertext_tile_size = tuple(cfg.INPUT.HIERTEXT_TILE.SIZE)
+        self.hiertext_tile_border_margin = int(
+            cfg.INPUT.HIERTEXT_TILE.BORDER_MARGIN
+        )
+
         # Rebuild augmentations
         logger.info(
             "Rebuilding the semi-supervised augmentations. The previous augmentations will be overridden."
@@ -424,23 +569,37 @@ class MultiBranchDatasetMapper(DatasetMapper):
             else:
                 raise e
 
+        crop_matrix = None
+        if self.is_train and self.hiertext_tile_enabled:
+            image, dataset_dict, crop_matrix = _apply_hiertext_training_tile(
+                image,
+                dataset_dict,
+                self.hiertext_tile_size,
+                self.hiertext_tile_border_margin,
+            )
+
         ######################################################################
         boxes = np.asarray(
             [
                 BoxMode.convert(
                     instance["bbox"], instance["bbox_mode"], BoxMode.XYXY_ABS
                 )
-                for instance in dataset_dict["annotations"]
+                for instance in dataset_dict.get("annotations", [])
             ]
-        )
+        ).reshape(-1, 4)
         ######################################################################
         strong_dict = copy.copy(dataset_dict)
         weak_dict = copy.copy(dataset_dict)
+        if crop_matrix is not None:
+            strong_dict["transform_matrix"] = crop_matrix.copy()
+            weak_dict["transform_matrix"] = crop_matrix.copy()
 
         def apply_augmentations(image, boxes, dataset_dict, augmentation):
             aug_input = T.StandardAugInput(image, boxes=boxes)
             transforms = aug_input.apply_augmentations(augmentation)
             image = aug_input.image
+
+            _record_augmented_valid_box(dataset_dict, transforms)
 
             image_shape = image.shape[:2]
             # Pytorch's dataloader is efficient on torch.Tensor due to shared-memory,
@@ -587,9 +746,9 @@ class DatasetMapperWithMatrix(DatasetMapper):
                 BoxMode.convert(
                     instance["bbox"], instance["bbox_mode"], BoxMode.XYXY_ABS
                 )
-                for instance in dataset_dict["annotations"]
+                for instance in dataset_dict.get("annotations", [])
             ]
-        )
+        ).reshape(-1, 4)
         ######################################################################
 
         # aug_input = T.StandardAugInput(image)
@@ -725,9 +884,9 @@ class MultiBranchPseudoDatasetMapper(DatasetMapper):
                 BoxMode.convert(
                     instance["bbox"], instance["bbox_mode"], BoxMode.XYXY_ABS
                 )
-                for instance in dataset_dict["annotations"]
+                for instance in dataset_dict.get("annotations", [])
             ]
-        )
+        ).reshape(-1, 4)
         ######################################################################
         strong_dict = copy.copy(dataset_dict)
         weak_dict = copy.copy(dataset_dict)

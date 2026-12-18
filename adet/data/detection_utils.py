@@ -72,6 +72,13 @@ def annotations_to_instances(annos, image_size, mask_format="polygon"):
     instance = d2_anno_to_inst(annos, image_size, mask_format)
 
     if not annos:
+        # Preserve the text-model Instances fields for an empty crop. The
+        # model reshapes the geometry tensors, so flat zero-length tensors stay
+        # compatible with any configured number of sampled points.
+        instance.beziers = torch.empty((0,), dtype=torch.float32)
+        instance.polyline = torch.empty((0,), dtype=torch.float32)
+        instance.boundary = torch.empty((0,), dtype=torch.float32)
+        instance.texts = torch.empty((0,), dtype=torch.int32)
         return instance
 
     # add attributes

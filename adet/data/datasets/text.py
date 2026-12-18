@@ -275,11 +275,10 @@ def load_text_json_ssl(json_file, image_root, dataset_name=None, extra_annotatio
     """
     from pycocotools.coco import COCO
 
-    semi_flag = os.path.basename(json_file)
-    semi_flag = os.path.splitext(semi_flag)[0]
-    semi_flag = semi_flag.split('_')[-1]
+    semi_flag = os.path.splitext(os.path.basename(json_file))[0].split('_')[-1]
+    dataset_suffix = (dataset_name or "").split("_")[-1]
 
-    if semi_flag == 'unlabeled':
+    if semi_flag in {'unlabel', 'unlabeled'} or dataset_suffix in {'unlabel', 'unlabeled'}:
         semi_anno = 'unsup'
     else:
         semi_anno = 'sup'
@@ -423,7 +422,7 @@ Category ids in annotations are not in [1, #categories]! We'll apply a mapping f
                 obj["polyline"] = (boundary[:, :2] + boundary[:, 2:][::-1, :]) / 2
 
             text = anno.get("rec", None)
-            if text:
+            if text and semi_anno != 'unsup':
                 text_check = np.array(text)
                 text_check = np.sum(text_check != voc_size_cfg)
                 # filter the instance without text script
@@ -437,7 +436,9 @@ Category ids in annotations are not in [1, #categories]! We'll apply a mapping f
             objs.append(obj)
 
         if objs == []:
-            if 'test' not in dataset_name and 'val' not in dataset_name:
+            # Real unlabeled datasets may intentionally contain images only.
+            # Keep them: SemiETS generates the targets with its teacher.
+            if semi_anno != 'unsup' and 'test' not in dataset_name and 'val' not in dataset_name:
                 continue
         record["annotations"] = objs
         record["semi"] = semi_anno

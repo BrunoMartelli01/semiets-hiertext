@@ -258,9 +258,15 @@ class ResizeShortestEdgeWithRecord(Augmentation):
             return NoOpTransform()
 
         newh, neww = ResizeShortestEdgeWithRecord.get_output_shape(h, w, size, self.max_size)
-        scale  = size / min(h, w)
         if self.record:
-            self.matrix =GTrans._get_scale_matrix(sx=scale , sy=scale ,inverse=False)
+            # ResizeTransform uses the rounded output dimensions. Record the
+            # exact transform applied to coordinates: ``size / min(h, w)`` is
+            # wrong when max_size caps the long edge and after integer rounding.
+            self.matrix = GTrans._get_scale_matrix(
+                sx=float(neww) / float(w),
+                sy=float(newh) / float(h),
+                inverse=False,
+            )
         return ResizeTransform(h, w, newh, neww, self.interp)
 
     def enable_record(self, mode: bool = True):

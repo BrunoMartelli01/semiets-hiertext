@@ -47,6 +47,8 @@ SOLVER:
     CLIP_TYPE: "full_model"
     CLIP_VALUE: 0.1
     NORM_TYPE: 2.0
+  AMP:
+    ENABLED: true
 
 INPUT:
   HFLIP_TRAIN: False
@@ -61,7 +63,7 @@ INPUT:
   FORMAT: "RGB"
 
 DATALOADER:
-  NUM_WORKERS: 8
+  NUM_WORKERS: 1
 
 VERSION: 2
 SEED: 42

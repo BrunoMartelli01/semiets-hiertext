@@ -46,6 +46,7 @@ from detectron2.modeling import GeneralizedRCNNWithTTA
 from detectron2.utils.logger import setup_logger
 
 from adet.data.dataset_mapper import DatasetMapperWithBasis
+from adet.data.hiertext_tiling import build_tiled_test_loader
 from adet.config import get_cfg
 from adet.checkpoint import AdetCheckpointer
 from adet.evaluation import TextEvaluator
@@ -136,6 +137,9 @@ class Trainer(DefaultTrainer):
         Overwrite it if you'd like a different data loader.
         """
         mapper = DatasetMapperWithBasis(cfg, False)
+        tiled_loader = build_tiled_test_loader(cfg, dataset_name, mapper)
+        if tiled_loader is not None:
+            return tiled_loader
         return build_detection_test_loader(cfg, dataset_name, mapper=mapper)
 
     @classmethod

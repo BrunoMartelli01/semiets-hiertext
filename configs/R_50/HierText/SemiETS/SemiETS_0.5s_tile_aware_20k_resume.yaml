@@ -1,0 +1,11 @@
+_BASE_: "SemiETS_0.5s_tile_aware.yaml"
+
+# Continuazione da 6k a 20k del run tile-aware (T_D=0.4). Avviare con --resume.
+MODEL:
+  WEIGHTS: "output/R50/hiertext/Finetune/semi_0.5s/tile_aware_seed42_6k_20261118/model_final.pth"
+
+SOLVER:
+  MAX_ITER: 20001
+  CHECKPOINT_PERIOD: 1000
+
+OUTPUT_DIR: "output/R50/hiertext/Finetune/semi_0.5s/tile_aware_seed42_20k_cont_from6k_20261121"

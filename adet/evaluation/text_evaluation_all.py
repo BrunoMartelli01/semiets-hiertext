@@ -1,5 +1,6 @@
 import contextlib
 import copy
+import hashlib
 import io
 import itertools
 import json
@@ -8,7 +9,7 @@ import numpy as np
 import os
 import re
 import torch
-from collections import OrderedDict
+from collections import Counter, OrderedDict, defaultdict
 from fvcore.common.file_io import PathManager
 from pycocotools.coco import COCO
 
@@ -22,6 +23,7 @@ from shapely.geometry import Polygon, LinearRing
 from adet.evaluation import text_eval_script
 from adet.evaluation import text_eval_script_ic15
 from adet.evaluation import text_eval_script_ct
+from adet.evaluation.hiertext_geometry import POLYGON_MODES, sanitize_hiertext_polygon
 import zipfile
 import pickle
 import editdistance
@@ -62,8 +64,8 @@ class TextEvaluator():
             with open(self.use_customer_dict, 'rb') as fp:
                 self.CTLABELS = pickle.load(fp)
 
-        # voc_size includes the unknown class, which is not in self.CTABLES
-        assert(int(self.voc_size - 1) == len(self.CTLABELS)), "voc_size is not matched dictionary size, got {} and {}.".format(int(self.voc_size - 1), len(self.CTLABELS))
+        assert(int(self.voc_size - 1) == len(self.CTLABELS)), \
+            "voc_size is not matched dictionary size, got {} and {}.".format(int(self.voc_size - 1), len(self.CTLABELS))
 
         json_file = PathManager.get_local_path(self._metadata.json_file)
         with contextlib.redirect_stdout(io.StringIO()):
@@ -71,8 +73,16 @@ class TextEvaluator():
 
         self.dataset_name = dataset_name
         self.submit = False
-        # use dataset_name to decide eval_gt_path
         self.lexicon_type = cfg.TEST.LEXICON_TYPE
+        self._hiertext_tile_enabled = bool(cfg.TEST.HIERTEXT_TILE.ENABLED)
+        self._hiertext_tile_nms_iou = float(cfg.TEST.HIERTEXT_TILE.NMS_IOU)
+        self._hiertext_polygon_mode = cfg.TEST.HIERTEXT_POLYGON_MODE
+        if self._hiertext_polygon_mode not in POLYGON_MODES:
+            raise ValueError(
+                "TEST.HIERTEXT_POLYGON_MODE must be one of {}, got {!r}".format(
+                    POLYGON_MODES, self._hiertext_polygon_mode
+                )
+            )
         if "totaltext" in dataset_name:
             self._text_eval_gt_path = "datasets/evaluation/gt_totaltext.zip"
             self._word_spotting = True
@@ -98,7 +108,6 @@ class TextEvaluator():
             self._word_spotting = False
             self.dataset_name = 'textocr'
         elif "cocotext_test" in dataset_name:
-            # self._text_eval_gt_path = "datasets/evaluation/gt_cocotext.zip"
             self._text_eval_gt_path = "datasets/evaluation/gt_cocotext_37.zip"
             self._word_spotting = False
             self.dataset_name = "cocotext_test"
@@ -106,18 +115,162 @@ class TextEvaluator():
             self._text_eval_gt_path = "datasets/evaluation/gt_cocotext.zip"
             self._word_spotting = False
             self.dataset_name = "cocotext"
-
+        elif "hiertext" in dataset_name:
+            self._text_eval_gt_path = (
+                cfg.TEST.HIERTEXT_GT.strip()
+                or "datasets/evaluation/gt_hiertext.zip"
+            )
+            if not cfg.TEST.HIERTEXT_EVAL_LEXICON:
+                self.lexicon_type = None
+            self._word_spotting = False
+            self.dataset_name = "hiertext"
         else:
             raise NotImplementedError
 
     def reset(self):
         self._predictions = []
 
+    @staticmethod
+    def _tile_instances_to_global(instances, input_dict):
+        """Drop internal-border predictions and shift a tile to image space."""
+
+        if "tile_x0" not in input_dict or len(instances) == 0:
+            return instances
+        x0, y0 = int(input_dict["tile_x0"]), int(input_dict["tile_y0"])
+        x1, y1 = int(input_dict["tile_x1"]), int(input_dict["tile_y1"])
+        original_width = int(input_dict["tile_original_width"])
+        original_height = int(input_dict["tile_original_height"])
+        margin = float(input_dict.get("tile_border_margin", 0))
+
+        boundaries = instances.bd
+        xs = boundaries[..., 0::2]
+        ys = boundaries[..., 1::2]
+        keep = torch.ones(len(instances), dtype=torch.bool, device=boundaries.device)
+        if x0 > 0:
+            keep &= xs.flatten(1).min(dim=1).values >= margin
+        if x1 < original_width:
+            keep &= xs.flatten(1).max(dim=1).values <= (x1 - x0 - margin)
+        if y0 > 0:
+            keep &= ys.flatten(1).min(dim=1).values >= margin
+        if y1 < original_height:
+            keep &= ys.flatten(1).max(dim=1).values <= (y1 - y0 - margin)
+
+        instances = instances[keep]
+        shifted = instances.bd.clone()
+        shifted[..., 0::2] += x0
+        shifted[..., 1::2] += y0
+        instances.bd = shifted
+        return instances
+
+    @staticmethod
+    def _nms_geometry(points):
+        try:
+            geometry = Polygon(np.asarray(points, dtype=np.float64))
+            if not geometry.is_valid:
+                geometry = geometry.buffer(0)
+            if geometry.is_empty or geometry.area <= 0:
+                return None
+            return geometry
+        except Exception:
+            return None
+
+    def _merge_hiertext_tiles(self, predictions):
+        """Merge tile records per image with geometry-only duplicate NMS."""
+
+        grouped = OrderedDict()
+        for prediction in predictions:
+            grouped.setdefault(prediction["image_id"], []).extend(
+                prediction["instances"]
+            )
+
+        merged = []
+        before, after = 0, 0
+        for image_id, instances in grouped.items():
+            # Scores below 0.1 are ignored later by ``to_eval_format``. Remove
+            # them before spatial NMS to keep dense tiled evaluation tractable.
+            instances = [item for item in instances if item["score"] > 0.1]
+            before += len(instances)
+            order = sorted(
+                range(len(instances)),
+                key=lambda index: (-instances[index]["score"], index),
+            )
+            kept = []
+            kept_geometries = []
+            kept_boxes = []
+            spatial_grid = defaultdict(list)
+            cell_size = 64.0
+
+            for index in order:
+                item = instances[index]
+                points = np.asarray(item["polys"], dtype=np.float64)
+                box = (
+                    float(points[:, 0].min()), float(points[:, 1].min()),
+                    float(points[:, 0].max()), float(points[:, 1].max()),
+                )
+                cells = [
+                    (gx, gy)
+                    for gx in range(int(np.floor(box[0] / cell_size)),
+                                    int(np.floor(box[2] / cell_size)) + 1)
+                    for gy in range(int(np.floor(box[1] / cell_size)),
+                                    int(np.floor(box[3] / cell_size)) + 1)
+                ]
+                candidates = set()
+                for cell in cells:
+                    candidates.update(spatial_grid[cell])
+
+                geometry = None
+                suppress = False
+                for kept_index in candidates:
+                    other_box = kept_boxes[kept_index]
+                    if (
+                        box[2] <= other_box[0] or other_box[2] <= box[0]
+                        or box[3] <= other_box[1] or other_box[3] <= box[1]
+                    ):
+                        continue
+                    if geometry is None:
+                        geometry = self._nms_geometry(points)
+                    other_geometry = kept_geometries[kept_index]
+                    if geometry is None or other_geometry is None:
+                        continue
+                    intersection = geometry.intersection(other_geometry).area
+                    union = geometry.union(other_geometry).area
+                    if union > 0 and intersection / union >= self._hiertext_tile_nms_iou:
+                        suppress = True
+                        break
+
+                if suppress:
+                    continue
+                if geometry is None:
+                    geometry = self._nms_geometry(points)
+                kept_index = len(kept)
+                kept.append(item)
+                kept_geometries.append(geometry)
+                kept_boxes.append(box)
+                for cell in cells:
+                    spatial_grid[cell].append(kept_index)
+
+            after += len(kept)
+            merged.append({"image_id": image_id, "instances": kept})
+
+        self._logger.info(
+            "HierText tiled merge: %d predictions above threshold -> %d after NMS",
+            before, after,
+        )
+        return merged
+
     def process(self, inputs, outputs):
         for input, output in zip(inputs, outputs):
             prediction = {"image_id": input["image_id"]}
             instances = output["instances"].to(self._cpu_device)
-            prediction["instances"] = self.instances_to_coco_json(instances, input)
+            instances = self._tile_instances_to_global(instances, input)
+            eval_input = input
+            if "tile_x0" in input:
+                eval_input = copy.copy(input)
+                eval_input["width"] = input["tile_original_width"]
+                eval_input["height"] = input["tile_original_height"]
+            prediction["instances"] = self.instances_to_coco_json(
+                instances, eval_input
+            )
             self._predictions.append(prediction)
 
     def to_eval_format(self, file_path, temp_dir="temp_det_results"):
@@ -129,34 +282,36 @@ class TextEvaluator():
             a = [c for c in s if ord(c) < 128]
             outa = ''
             for i in a:
-                outa +=i
+                outa += i
             return outa
 
+        dirn = temp_dir
+        os.makedirs(dirn, exist_ok=True)
+        aggregate_path = os.path.join(dirn, ".all_detections.tmp")
         with open(file_path, 'r') as f:
             data = json.load(f)
-            with open('temp_all_det_cors.txt', 'w') as f2:
+            with open(aggregate_path, 'w') as f2:
                 for ix in range(len(data)):
                     if data[ix]['score'] > 0.1:
                         outstr = '{}: '.format(data[ix]['image_id'])
                         for i in range(len(data[ix]['polys'])):
-                            if "ctw1500" in self.dataset_name:
-                                # there are many boundary points on each side, 'float' type is used for ctw1500
-                                # the original implementation in Adelaidet adopts 'int'
-                                outstr = outstr + str(float(data[ix]['polys'][i][0])) +\
-                                         ','+str(float(data[ix]['polys'][i][1])) +','
+                            use_float = "ctw1500" in self.dataset_name or (
+                                self.dataset_name == "hiertext"
+                                and self._hiertext_polygon_mode != "legacy"
+                            )
+                            if use_float:
+                                outstr = outstr + str(float(data[ix]['polys'][i][0])) + \
+                                         ',' + str(float(data[ix]['polys'][i][1])) + ','
                             else:
                                 outstr = outstr + str(int(data[ix]['polys'][i][0])) + \
                                          ',' + str(int(data[ix]['polys'][i][1])) + ','
-
                         ass = str(data[ix]['rec'])
-                        if len(ass)>=0: # 
-                            outstr = outstr + str(round(data[ix]['score'], 3)) +',####'+ass+'\n'	
+                        if len(ass) >= 0:
+                            outstr = outstr + str(round(data[ix]['score'], 3)) + ',####' + ass + '\n'
                             f2.writelines(outstr)
                 f2.close()
-        dirn = temp_dir
-        fres = open('temp_all_det_cors.txt', 'r').readlines()
-        if not os.path.isdir(dirn):
-            os.mkdir(dirn)
+        with open(aggregate_path, 'r') as aggregate_handle:
+            fres = aggregate_handle.readlines()
         for line in fres:
             line = line.strip()
             s = line.split(': ')
@@ -170,103 +325,118 @@ class TextEvaluator():
                 score = ptr[0].split(',')[-1]
                 cors = ','.join(e for e in ptr[0].split(',')[:-1])
                 if self.dataset_name == 'cocotext_test':
-                    fout.writelines(cors+','+score+',####'+str(ptr[1])+'\n')
+                    fout.writelines(cors + ',' + score + ',####' + str(ptr[1]) + '\n')
                 else:
-                    fout.writelines(cors+',####'+str(ptr[1])+'\n')
-        os.remove("temp_all_det_cors.txt")
+                    fout.writelines(cors + ',####' + str(ptr[1]) + '\n')
+        os.remove(aggregate_path)
 
     def sort_detection(self, temp_dir):
-        origin_file = temp_dir
-        base,temp  = temp_dir.split('/',1)
-        output_file = os.path.join(base,"final_"+temp)
-        output_file_full = os.path.join(base,"full_final_"+temp)
+        normalized_temp_dir = os.path.normpath(temp_dir)
+        origin_file = os.path.join(normalized_temp_dir, "")
+        base = os.path.dirname(normalized_temp_dir)
+        temp = os.path.basename(normalized_temp_dir)
+        output_file = os.path.join(base, "final_" + temp, "")
+        output_file_full = os.path.join(base, "full_final_" + temp, "")
         if not os.path.isdir(output_file_full):
             os.mkdir(output_file_full)
         if not os.path.isdir(output_file):
             os.mkdir(output_file)
-        files = glob.glob(origin_file+'*.txt')
+        files = glob.glob(os.path.join(origin_file, '*.txt'))
         files.sort()
         if "totaltext" in self.dataset_name:
             if not self.lexicon_type == None:
                 lexicon_path = 'datasets/totaltext/weak_voc_new.txt'
-                lexicon_fid=open(lexicon_path, 'r')
+                lexicon_fid = open(lexicon_path, 'r')
                 pair_list = open('datasets/totaltext/weak_voc_pair_list.txt', 'r')
                 pairs = dict()
                 for line in pair_list.readlines():
-                    line=line.strip()
+                    line = line.strip()
                     word = line.split(' ')[0].upper()
-                    word_gt = line[len(word)+1:]
+                    word_gt = line[len(word) + 1:]
                     pairs[word] = word_gt
-                lexicon_fid=open(lexicon_path, 'r')
-                lexicon=[]
+                lexicon_fid = open(lexicon_path, 'r')
+                lexicon = []
                 for line in lexicon_fid.readlines():
-                    line=line.strip()
+                    line = line.strip()
                     lexicon.append(line)
         elif "ctw1500" in self.dataset_name:
             if not self.lexicon_type == None:
                 lexicon_path = 'datasets/ctw1500/weak_voc_new.txt'
-                lexicon_fid=open(lexicon_path, 'r')
+                lexicon_fid = open(lexicon_path, 'r')
                 pair_list = open('datasets/ctw1500/weak_voc_pair_list.txt', 'r')
                 pairs = dict()
-                lexicon_fid=open(lexicon_path, 'r')
-                lexicon=[]
+                lexicon_fid = open(lexicon_path, 'r')
+                lexicon = []
                 for line in lexicon_fid.readlines():
-                    line=line.strip()
+                    line = line.strip()
                     lexicon.append(line)
                     pairs[line.upper()] = line
         elif "ic15" in self.dataset_name:
-            if self.lexicon_type==1: 
-                # generic lexicon
+            if self.lexicon_type == 1:
                 lexicon_path = 'datasets/ic15/GenericVocabulary_new.txt'
-                lexicon_fid=open(lexicon_path, 'r')
+                lexicon_fid = open(lexicon_path, 'r')
                 pair_list = open('datasets/ic15/GenericVocabulary_pair_list.txt', 'r')
                 pairs = dict()
                 for line in pair_list.readlines():
-                    line=line.strip()
+                    line = line.strip()
                     word = line.split(' ')[0].upper()
-                    word_gt = line[len(word)+1:]
+                    word_gt = line[len(word) + 1:]
                     pairs[word] = word_gt
-                lexicon_fid=open(lexicon_path, 'r')
-                lexicon=[]
+                lexicon_fid = open(lexicon_path, 'r')
+                lexicon = []
                 for line in lexicon_fid.readlines():
-                    line=line.strip()
+                    line = line.strip()
                     lexicon.append(line)
-            if self.lexicon_type==2:
-                # weak lexicon
+            if self.lexicon_type == 2:
                 lexicon_path = 'datasets/ic15/ch4_test_vocabulary_new.txt'
-                lexicon_fid=open(lexicon_path, 'r')
+                lexicon_fid = open(lexicon_path, 'r')
                 pair_list = open('datasets/ic15/ch4_test_vocabulary_pair_list.txt', 'r')
                 pairs = dict()
                 for line in pair_list.readlines():
-                    line=line.strip()
+                    line = line.strip()
                     word = line.split(' ')[0].upper()
-                    word_gt = line[len(word)+1:]
+                    word_gt = line[len(word) + 1:]
                     pairs[word] = word_gt
-                lexicon_fid=open(lexicon_path, 'r')
-                lexicon=[]
+                lexicon_fid = open(lexicon_path, 'r')
+                lexicon = []
                 for line in lexicon_fid.readlines():
-                    line=line.strip()
+                    line = line.strip()
                     lexicon.append(line)
         elif "inversetext" in self.dataset_name:
             if not self.lexicon_type == None:
                 lexicon_path = 'datasets/inversetext/inversetext_lexicon.txt'
-                lexicon_fid=open(lexicon_path, 'r')
+                lexicon_fid = open(lexicon_path, 'r')
                 pair_list = open('datasets/inversetext/inversetext_pair_list.txt', 'r')
                 pairs = dict()
                 for line in pair_list.readlines():
-                    line=line.strip()
+                    line = line.strip()
                     word = line.split(' ')[0].upper()
-                    word_gt = line[len(word)+1:]
+                    word_gt = line[len(word) + 1:]
                     pairs[word] = word_gt
-                lexicon_fid=open(lexicon_path, 'r')
-                lexicon=[]
+                lexicon_fid = open(lexicon_path, 'r')
+                lexicon = []
                 for line in lexicon_fid.readlines():
-                    line=line.strip()
+                    line = line.strip()
                     lexicon.append(line)
         elif "textocr" in self.dataset_name:
             self.lexicon_type = None
         elif "cocotext" in self.dataset_name:
             self.lexicon_type = None
+        elif "hiertext" in self.dataset_name:
+            if not self.lexicon_type is None:
+                lexicon_path = 'datasets/hiertext/weak_voc_new.txt'
+                pair_list = open('datasets/hiertext/weak_voc_pair_list.txt', 'r')
+                pairs = dict()
+                for line in pair_list.readlines():
+                    line = line.strip()
+                    word = line.split(' ')[0].upper()
+                    word_gt = line[len(word) + 1:]
+                    pairs[word] = word_gt
+                lexicon_fid = open(lexicon_path, 'r')
+                lexicon = []
+                for line in lexicon_fid.readlines():
+                    line = line.strip()
+                    lexicon.append(line)
 
         def find_match_word(rec_str, pairs, lexicon=None):
             rec_str = rec_str.upper()
@@ -279,30 +449,33 @@ class TextEvaluator():
                 ed = editdistance.eval(rec_str, word)
                 length_dist = abs(len(word) - len(rec_str))
                 dist = ed
-                if dist<dist_min:
+                if dist < dist_min:
                     dist_min = dist
                     match_word = pairs[word]
                     match_dist = dist
             return match_word, match_dist
 
+        geometry_counts = Counter()
         for i in files:
             if "ic15" in self.dataset_name:
                 out = output_file + 'res_img_' + str(int(i.split('/')[-1].split('.')[0])) + '.txt'
                 out_full = output_file_full + 'res_img_' + str(int(i.split('/')[-1].split('.')[0])) + '.txt'
-                if self.lexicon_type==3:
-                    lexicon_path = 'datasets/ic15/new_strong_lexicon/new_voc_img_' + str(int(i.split('/')[-1].split('.')[0])) + '.txt'
-                    lexicon_fid=open(lexicon_path, 'r')
-                    pair_list = open('datasets/ic15/new_strong_lexicon/pair_voc_img_' + str(int(i.split('/')[-1].split('.')[0])) + '.txt')
+                if self.lexicon_type == 3:
+                    lexicon_path = 'datasets/ic15/new_strong_lexicon/new_voc_img_' + str(
+                        int(i.split('/')[-1].split('.')[0])) + '.txt'
+                    lexicon_fid = open(lexicon_path, 'r')
+                    pair_list = open('datasets/ic15/new_strong_lexicon/pair_voc_img_' + str(
+                        int(i.split('/')[-1].split('.')[0])) + '.txt')
                     pairs = dict()
                     for line in pair_list.readlines():
-                        line=line.strip()
+                        line = line.strip()
                         word = line.split(' ')[0].upper()
-                        word_gt = line[len(word)+1:]
+                        word_gt = line[len(word) + 1:]
                         pairs[word] = word_gt
-                    lexicon_fid=open(lexicon_path, 'r')
-                    lexicon=[]
+                    lexicon_fid = open(lexicon_path, 'r')
+                    lexicon = []
                     for line in lexicon_fid.readlines():
-                        line=line.strip()
+                        line = line.strip()
                         lexicon.append(line)
             else:
                 out = i.replace(origin_file, output_file)
@@ -312,46 +485,40 @@ class TextEvaluator():
             fout_full = open(out_full, 'w')
             for iline, line in enumerate(fin):
                 ptr = line.strip().split(',####')
-                rec  = ptr[1]
+                rec = ptr[1]
                 cors = ptr[0].split(',')
                 if self.dataset_name == 'cocotext_test':
                     score = cors[-1]
                     cors = cors[:-1]
-                assert(len(cors) %2 == 0), 'cors invalid.'
-                if "ctw1500" in self.dataset_name:
-                    pts = [(float(cors[j]), float(cors[j+1])) for j in range(0,len(cors),2)] # int->float
+                assert (len(cors) % 2 == 0), 'cors invalid.'
+                hiertext_float = (
+                    self.dataset_name == "hiertext"
+                    and self._hiertext_polygon_mode != "legacy"
+                )
+                if "ctw1500" in self.dataset_name or hiertext_float:
+                    pts = [(float(cors[j]), float(cors[j + 1])) for j in range(0, len(cors), 2)]
                 else:
                     pts = [(int(cors[j]), int(cors[j + 1])) for j in range(0, len(cors), 2)]
-                try:
-                    pgt = Polygon(pts)
-                except Exception as e:
-                    print(e)
-                    print('An invalid detection in {} line {} is removed ... '.format(i, iline))
-                    continue
-                """
-                codes bellow are only used for visualization Demo
-                """
-                #################################
-                # if not pgt.is_valid:
-                #     from shapely.validation import explain_validity
-                #     invalid_reason = explain_validity(pgt)
-                #     # print(f"Invalid Reason: {invalid_reason}")
-                #     is_simple = pgt.is_simple
-                #     # print(f"Is Simple: {is_simple}")
-                #     # if not simple try to use buffer to tackle
-                #     if not is_simple:
-                #         buffered_polygon = pgt.buffer(0)
-                #
-                #         # re-check
-                #         is_simple_after_buffer = buffered_polygon.is_simple
-                #         print(f"Is Simple After Buffer: {is_simple_after_buffer}")
-                #
-                #         pgt = buffered_polygon
-                #######################################
-                if not self.dataset_name == 'cocotext_test' and not pgt.is_valid:
-                    print('An invalid detection in {} line {} is removed ... '.format(i, iline))
-                    continue
-                    
+                if self.dataset_name == "hiertext":
+                    geometry_counts["input"] += 1
+                    sanitized, status = sanitize_hiertext_polygon(
+                        np.asarray(pts, dtype=np.float64),
+                        mode=self._hiertext_polygon_mode,
+                    )
+                    geometry_counts[status] += 1
+                    if sanitized is None:
+                        continue
+                    pts = [tuple(point) for point in sanitized]
+                else:
+                    try:
+                        pgt = Polygon(pts)
+                    except Exception as e:
+                        print(e)
+                        print('An invalid detection in {} line {} is removed ... '.format(i, iline))
+                        continue
+                    if not self.dataset_name == 'cocotext_test' and not pgt.is_valid:
+                        print('An invalid detection in {} line {} is removed ... '.format(i, iline))
+                        continue
                 pRing = LinearRing(pts)
                 if not "ic15" in self.dataset_name:
                     if pRing.is_ccw:
@@ -362,8 +529,8 @@ class TextEvaluator():
                 min_y = 100000
                 max_y = 0
                 for ipt in pts:
-                    if "ctw1500" in self.dataset_name:
-                        outstr += (str(float(ipt[0]))+','+ str(float(ipt[1]))+',')  # int->float
+                    if "ctw1500" in self.dataset_name or hiertext_float:
+                        outstr += (str(float(ipt[0])) + ',' + str(float(ipt[1])) + ',')
                     elif self.dataset_name == 'cocotext_test':
                         min_x = min(min_x, int(ipt[0]))
                         max_x = max(max_x, int(ipt[0]))
@@ -381,76 +548,88 @@ class TextEvaluator():
                     outstr = outstr + f',{score},' + rec
                 else:
                     outstr = outstr + ',####' + rec
-                fout.writelines(outstr+'\n')
+                fout.writelines(outstr + '\n')
                 if self.lexicon_type is None:
                     rec_full = rec
                 else:
-                    match_word, match_dist = find_match_word(rec,pairs,lexicon)
-                    if match_dist<1.5:
+                    match_word, match_dist = find_match_word(rec, pairs, lexicon)
+                    if match_dist < 1.5:
                         rec_full = match_word
                         if "ic15" in self.dataset_name:
                             pts = pts + ',' + rec_full
                         else:
                             pts = pts + ',####' + rec_full
-                        fout_full.writelines(pts+'\n')
+                        fout_full.writelines(pts + '\n')
             fout.close()
             fout_full.close()
 
-
+        if self.dataset_name == "hiertext":
+            gt_hash = hashlib.sha256()
+            with open(self._text_eval_gt_path, "rb") as gt_handle:
+                for chunk in iter(lambda: gt_handle.read(1024 * 1024), b""):
+                    gt_hash.update(chunk)
+            geometry_report = {
+                "dataset": self.dataset_name,
+                "gt_path": self._text_eval_gt_path,
+                "gt_sha256": gt_hash.hexdigest(),
+                "polygon_mode": self._hiertext_polygon_mode,
+                "counts": dict(sorted(geometry_counts.items())),
+            }
+            self._logger.info("HierText geometry post-process: %s", geometry_report)
+            if self._output_dir:
+                PathManager.mkdirs(self._output_dir)
+                report_path = os.path.join(self._output_dir, "geometry_postprocess.json")
+                with PathManager.open(report_path, "w") as report_handle:
+                    json.dump(geometry_report, report_handle, indent=2, sort_keys=True)
+                    report_handle.write("\n")
 
         def zipdir(path, ziph):
-            # ziph is zipfile handle
             for root, dirs, files in os.walk(path):
                 for file in files:
-                    ziph.write(os.path.join(root, file))
+                    full_path = os.path.join(root, file)
+                    ziph.write(full_path, os.path.relpath(full_path, path))
 
+        result_path = os.path.join(base, "det.zip")
+        result_path_full = os.path.join(base, "det_full.zip")
         if "ic15" in self.dataset_name:
-            os.system('zip -r -q -j '+f'{base}/'+'det.zip'+' '+output_file+'/*')
-            os.system('zip -r -q -j '+f'{base}/'+'det_full.zip'+' '+output_file_full+'/*')
-            shutil.rmtree(origin_file)
-            shutil.rmtree(output_file)
-            shutil.rmtree(output_file_full)
-            return os.path.join(base,"det.zip"), os.path.join(base,"det_full.zip")
+            with zipfile.ZipFile(result_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+                zipdir(output_file, zipf)
+            with zipfile.ZipFile(result_path_full, 'w', zipfile.ZIP_DEFLATED) as zipf_full:
+                zipdir(output_file_full, zipf_full)
         else:
-            # current_working_directory = os.getcwd()
-            # full_output_path = os.path.join(current_working_directory, output_dir)
-            os.chdir(output_file)
-            zipf = zipfile.ZipFile('../det.zip', 'w', zipfile.ZIP_DEFLATED)
-            zipdir('./', zipf)
-            zipf.close()
-            os.chdir("../../")
+            with zipfile.ZipFile(result_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+                zipdir(output_file, zipf)
+            with zipfile.ZipFile(result_path_full, 'w', zipfile.ZIP_DEFLATED) as zipf_full:
+                zipdir(output_file_full, zipf_full)
 
+        shutil.rmtree(origin_file)
+        shutil.rmtree(output_file)
+        shutil.rmtree(output_file_full)
+        return result_path, result_path_full
 
-            os.chdir(output_file_full)
-            zipf_full = zipfile.ZipFile('../det_full.zip', 'w', zipfile.ZIP_DEFLATED)
-            zipdir('./', zipf_full)
-            zipf_full.close()
-            os.chdir("../../")
-            # clean temp files
-
-            shutil.rmtree(origin_file)
-            shutil.rmtree(output_file)
-            shutil.rmtree(output_file_full)
-            return os.path.join(base,"det.zip"), os.path.join(base,"det_full.zip")
-    
     def evaluate_with_official_code(self, result_path, gt_path):
         if "ic15" in self.dataset_name:
-            return text_eval_script_ic15.text_eval_main_ic15(det_file=result_path, gt_file=gt_path, is_word_spotting=self._word_spotting)
+            return text_eval_script_ic15.text_eval_main_ic15(det_file=result_path, gt_file=gt_path,
+                                                              is_word_spotting=self._word_spotting)
         elif "cocotext" in self.dataset_name:
-            return text_eval_script_ct.text_eval_main_ct(det_file=result_path, gt_file=gt_path, is_word_spotting=self._word_spotting)
+            return text_eval_script_ct.text_eval_main_ct(det_file=result_path, gt_file=gt_path,
+                                                          is_word_spotting=self._word_spotting)
         else:
-            return text_eval_script.text_eval_main(det_file=result_path, gt_file=gt_path, is_word_spotting=self._word_spotting)
+            return text_eval_script.text_eval_main(det_file=result_path, gt_file=gt_path,
+                                                    is_word_spotting=self._word_spotting)
 
     def evaluate(self):
         if self._distributed:
             comm.synchronize()
             predictions = comm.gather(self._predictions, dst=0)
             predictions = list(itertools.chain(*predictions))
-
             if not comm.is_main_process():
                 return {}
         else:
             predictions = self._predictions
+
+        if self._hiertext_tile_enabled and self.dataset_name == "hiertext":
+            predictions = self._merge_hiertext_tiles(predictions)
 
         if len(predictions) == 0:
             self._logger.warning("[COCOEvaluator] Did not receive valid predictions.")
@@ -459,12 +638,12 @@ class TextEvaluator():
 
         PathManager.mkdirs(self._output_dir)
         if self.submit:
-            file_path = os.path.join(self._output_dir, self.dataset_name+"_submit.txt")
+            file_path = os.path.join(self._output_dir, self.dataset_name + "_submit.txt")
             self._logger.info("Saving results to {}".format(file_path))
             with PathManager.open(file_path, "w") as f:
                 for prediction in predictions:
-                    write_id = "{:06d}".format(prediction["image_id"]+1)
-                    write_img_name = "test_"+write_id+'.jpg\n'
+                    write_id = "{:06d}".format(prediction["image_id"] + 1)
+                    write_img_name = "test_" + write_id + '.jpg\n'
                     f.write(write_img_name)
                     if len(prediction["instances"]) > 0:
                         for inst in prediction["instances"]:
@@ -474,8 +653,8 @@ class TextEvaluator():
                             if not LinearRing(write_poly).is_ccw:
                                 write_poly.reverse()
                             write_poly = np.array(write_poly).reshape(-1).tolist()
-                            write_poly = ','.join(list(map(str,write_poly)))
-                            f.write(write_poly+','+write_text+'\n')
+                            write_poly = ','.join(list(map(str, write_poly)))
+                            f.write(write_poly + ',' + write_text + '\n')
                 f.flush()
             self._logger.info("Ready to submit results from {}".format(file_path))
         else:
@@ -487,49 +666,14 @@ class TextEvaluator():
                 f.flush()
 
         self._results = OrderedDict()
-        # eval text
         if not self._text_eval_gt_path:
             return copy.deepcopy(self._results)
         if 'ic15' in self.dataset_name:
-            single_train = ( self.lexicon_type == 4 )
+            single_train = (self.lexicon_type == 4)
             self.lexicon_type = 3
-        #temp_dir = "temp_det_results/"
-        # The original code utilized 'temp_dir' which posed challenges in supporting parallel evaluating.
-        # The code now handles 'temp_dir' in a manner that supports concurrent evaluating processes without conflicts.
-        if (not 'textocr' in self.dataset_name) and (not 'ic15' in self.dataset_name or single_train) and (not 'cocotext' in self.dataset_name):
-            i=0
-            temp_dir = f'temp_evaluate_dir_{i}'
-            while os.path.exists(temp_dir):
-                i+=1
-                temp_dir = f'temp_evaluate_dir_{i}'
-            temp_dir = os.path.join(temp_dir,"temp_det_results/")
-            PathManager.mkdirs(temp_dir)
-            self.to_eval_format(file_path, temp_dir)
-            result_path, result_path_full = self.sort_detection(temp_dir)
-            text_result = self.evaluate_with_official_code(result_path, self._text_eval_gt_path) # None
-            text_result["e2e_method"] = "None-" + text_result["e2e_method"]
-            dict_lexicon = {"1": "Generic", "2": "Weak", "3": "Strong"}
-            text_result_full = self.evaluate_with_official_code(result_path_full, self._text_eval_gt_path) # with lexicon
-            text_result_full["e2e_method"] = dict_lexicon[str(self.lexicon_type)] + "-" + text_result_full["e2e_method"]
-            # os.remove(result_path)
-            # os.remove(result_path_full)
-            shutil.rmtree(temp_dir.split('/',1)[0])
-
-
-            # parse
-            template = "(\S+): (\S+): (\S+), (\S+): (\S+), (\S+): (\S+)"
-            result = text_result["det_only_method"]
-            groups = re.match(template, result).groups()
-            self._results[groups[0]] = {groups[i*2+1]: float(groups[(i+1)*2]) for i in range(3)}
-            result = text_result["e2e_method"]
-            groups = re.match(template, result).groups()
-            self._results[groups[0]] = {groups[i*2+1]: float(groups[(i+1)*2]) for i in range(3)}
-            result = text_result_full["e2e_method"]
-            groups = re.match(template, result).groups()
-            self._results[groups[0]] = {groups[i*2+1]: float(groups[(i+1)*2]) for i in range(3)}
-
-            return copy.deepcopy(self._results)
-        elif 'textocr' in self.dataset_name or 'cocotext' in self.dataset_name:
+        if (not 'textocr' in self.dataset_name) and \
+           (not 'ic15' in self.dataset_name or single_train) and \
+           (not 'cocotext' in self.dataset_name) :
             i = 0
             temp_dir = f'temp_evaluate_dir_{i}'
             while os.path.exists(temp_dir):
@@ -539,11 +683,43 @@ class TextEvaluator():
             PathManager.mkdirs(temp_dir)
             self.to_eval_format(file_path, temp_dir)
             result_path, result_path_full = self.sort_detection(temp_dir)
-            text_result = self.evaluate_with_official_code(result_path, self._text_eval_gt_path)  # None
+            text_result = self.evaluate_with_official_code(result_path, self._text_eval_gt_path)
+            text_result["e2e_method"] = "None-" + text_result["e2e_method"]
+            text_result_full = None
+            if self.lexicon_type is not None:
+                dict_lexicon = {"1": "Generic", "2": "Weak", "3": "Strong"}
+                text_result_full = self.evaluate_with_official_code(result_path_full, self._text_eval_gt_path)
+                text_result_full["e2e_method"] = dict_lexicon[str(self.lexicon_type)] + "-" + text_result_full["e2e_method"]
+            shutil.rmtree(temp_dir.split('/', 1)[0])
+
+            template = "(\S+): (\S+): (\S+), (\S+): (\S+), (\S+): (\S+)"
+            result = text_result["det_only_method"]
+            groups = re.match(template, result).groups()
+            self._results[groups[0]] = {groups[i * 2 + 1]: float(groups[(i + 1) * 2]) for i in range(3)}
+            result = text_result["e2e_method"]
+            groups = re.match(template, result).groups()
+            self._results[groups[0]] = {groups[i * 2 + 1]: float(groups[(i + 1) * 2]) for i in range(3)}
+            if text_result_full is not None:
+                result = text_result_full["e2e_method"]
+                groups = re.match(template, result).groups()
+                self._results[groups[0]] = {groups[i * 2 + 1]: float(groups[(i + 1) * 2]) for i in range(3)}
+
+            return copy.deepcopy(self._results)
+
+        elif 'textocr' in self.dataset_name or 'cocotext' in self.dataset_name :
+            i = 0
+            temp_dir = f'temp_evaluate_dir_{i}'
+            while os.path.exists(temp_dir):
+                i += 1
+                temp_dir = f'temp_evaluate_dir_{i}'
+            temp_dir = os.path.join(temp_dir, "temp_det_results/")
+            PathManager.mkdirs(temp_dir)
+            self.to_eval_format(file_path, temp_dir)
+            result_path, result_path_full = self.sort_detection(temp_dir)
+            text_result = self.evaluate_with_official_code(result_path, self._text_eval_gt_path)
             text_result["e2e_method"] = "None-" + text_result["e2e_method"]
             shutil.rmtree(temp_dir.split('/', 1)[0])
 
-            # parse
             template = "(\S+): (\S+): (\S+), (\S+): (\S+), (\S+): (\S+)"
             result = text_result["det_only_method"]
             groups = re.match(template, result).groups()
@@ -553,9 +729,10 @@ class TextEvaluator():
             self._results[groups[0]] = {groups[i * 2 + 1]: float(groups[(i + 1) * 2]) for i in range(3)}
 
             return copy.deepcopy(self._results)
+
         else:
-            word_spotting = [False,True]
-            type = ['E2E' , 'WORD_SPOTTING']
+            word_spotting = [False, True]
+            type = ['E2E', 'WORD_SPOTTING']
             lexicon_type = [3, 2, 1]
             for k in range(2):
                 self._word_spotting = word_spotting[k]
@@ -572,31 +749,24 @@ class TextEvaluator():
                     PathManager.mkdirs(temp_dir)
                     self.to_eval_format(file_path, temp_dir)
                     result_path, result_path_full = self.sort_detection(temp_dir)
-                    text_result = self.evaluate_with_official_code(result_path, self._text_eval_gt_path)  # None
+                    text_result = self.evaluate_with_official_code(result_path, self._text_eval_gt_path)
                     text_result["e2e_method"] = "None-" + text_result["e2e_method"]
                     dict_lexicon = {"1": "Generic", "2": "Weak", "3": "Strong"}
-                    text_result_full = self.evaluate_with_official_code(result_path_full,
-                                                                        self._text_eval_gt_path)  # with lexicon
-                    text_result_full["e2e_method"] = f'{title}'+"-"+ dict_lexicon[str(self.lexicon_type)] + "-" + text_result_full["e2e_method"]
-                    # os.remove(result_path)
-                    # os.remove(result_path_full)
+                    text_result_full = self.evaluate_with_official_code(result_path_full, self._text_eval_gt_path)
+                    text_result_full["e2e_method"] = f'{title}' + "-" + dict_lexicon[
+                        str(self.lexicon_type)] + "-" + text_result_full["e2e_method"]
                     shutil.rmtree(temp_dir.split('/', 1)[0])
 
-                    # parse
                     template = "(\S+): (\S+): (\S+), (\S+): (\S+), (\S+): (\S+)"
-                    if j == 0 and k==0:
+                    if j == 0 and k == 0:
                         result = text_result["det_only_method"]
                         groups = re.match(template, result).groups()
                         self._results[groups[0]] = {groups[i * 2 + 1]: float(groups[(i + 1) * 2]) for i in range(3)}
-                        # result = text_result["e2e_method"]
-                        # groups = re.match(template, result).groups()
-                        # self._results[groups[0]] = {groups[i * 2 + 1]: float(groups[(i + 1) * 2]) for i in range(3)}
                     result = text_result_full["e2e_method"]
                     groups = re.match(template, result).groups()
                     self._results[groups[0]] = {groups[i * 2 + 1]: float(groups[(i + 1) * 2]) for i in range(3)}
 
             return copy.deepcopy(self._results)
-
 
     def instances_to_coco_json(self, instances, inputs):
         img_id = inputs["image_id"]
@@ -646,23 +816,23 @@ class TextEvaluator():
                         last_char = c
             else:
                 last_char = '###'
-
         return s
-            
+
+
 def polygon2rbox(polygon, image_height, image_width):
     poly = np.array(polygon).reshape((-1, 2)).astype(np.float32)
     rect = cv2.minAreaRect(poly)
     corners = cv2.boxPoints(rect)
     corners = np.array(corners, dtype="int")
     pts = get_tight_rect(corners, 0, 0, image_height, image_width, 1)
-    pts = np.array(pts).reshape(-1,2)
+    pts = np.array(pts).reshape(-1, 2)
     pts = pts.tolist()
     return pts
+
 
 def get_tight_rect(points, start_x, start_y, image_height, image_width, scale):
     points = list(points)
     ps = sorted(points, key=lambda x: x[0])
-
     if ps[1][1] > ps[0][1]:
         px1 = ps[0][0] * scale + start_x
         py1 = ps[0][1] * scale + start_y
@@ -683,7 +853,6 @@ def get_tight_rect(points, start_x, start_y, image_height, image_width, scale):
         py2 = ps[3][1] * scale + start_y
         px3 = ps[2][0] * scale + start_x
         py3 = ps[2][1] * scale + start_y
-
     px1 = min(max(px1, 1), image_width - 1)
     px2 = min(max(px2, 1), image_width - 1)
     px3 = min(max(px3, 1), image_width - 1)

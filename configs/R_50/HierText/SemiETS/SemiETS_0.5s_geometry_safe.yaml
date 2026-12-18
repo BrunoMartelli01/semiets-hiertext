@@ -1,0 +1,9 @@
+_BASE_: "SemiETS_0.5s_recovered.yaml"
+
+# Split unlabeled image-only e maschera selettiva sulle boundary auto-intersecanti.
+DATASETS:
+  TRAIN: ("hiertext_train_0.5_label", "hiertext_train_0.5_v2_unlabel")
+
+SSL:
+  FILTER_INVALID_PSEUDO_GEOMETRY: False
+  MASK_INVALID_PSEUDO_BOUNDARY_LOSS: True

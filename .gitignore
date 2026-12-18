@@ -172,3 +172,28 @@ cython_debug/
 
 # PyPI configuration file
 .pypirc
+
+# Local outputs, datasets, weights and LaTeX build files
+/runs/
+/logs/
+/output/
+/temp_evaluate_dir_*/
+/datasets/hiertext/*.json
+/datasets/hiertext/*.jsonl*
+/datasets/hiertext/*.tgz
+/datasets/hiertext/*_images/
+/datasets/evaluation/
+*.pth
+*.zip
+*.aux
+*.fdb_latexmk
+*.fls
+*.lof
+*.lot
+*.nav
+*.out
+*.snm
+*.synctex.gz
+*.toc
+*.vrb
+

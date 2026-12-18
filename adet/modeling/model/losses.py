@@ -15,6 +15,41 @@ try:
 except ImportError:
     skm = None
 
+
+def _matched_pseudo_confidence_weights(
+        targets,
+        indices,
+        reference,
+        enabled=False,
+        minimum=1.0,
+        threshold=0.0,
+        full_score=1.0,
+        score_key='scores',
+):
+    """Return one confidence weight for each matched pseudo-target."""
+
+    matched_weights = []
+    if enabled:
+        threshold = float(threshold)
+        full_score = max(float(full_score), threshold + 1e-6)
+    for target, (_, target_indices) in zip(targets, indices):
+        if target_indices.numel() == 0:
+            continue
+        if enabled and score_key in target:
+            scores = target[score_key][target_indices].to(
+                device=reference.device, dtype=reference.dtype
+            )
+            progress = ((scores - threshold) / (full_score - threshold)).clamp(0.0, 1.0)
+            weights = float(minimum) + (1.0 - float(minimum)) * progress
+        else:
+            weights = torch.ones(
+                target_indices.numel(), device=reference.device, dtype=reference.dtype
+            )
+        matched_weights.append(weights)
+    if not matched_weights:
+        return torch.empty(0, device=reference.device, dtype=reference.dtype)
+    return torch.cat(matched_weights)
+
 @torch.no_grad()
 def gen_relative_distance_mat(outputs , targets, idx, indices,valid_idx=None):
     epsilon = 1e-15 # avoid max boundary distance equals to zero which makes RCD nan
@@ -464,6 +499,15 @@ class SetAdaptiveO2MCriterionSemi(nn.Module):
             rec_adaptive_type = 'polygon_diou',
             use_task_specific_matcher = False,
             precise_teacher = False,
+            pseudo_no_object_weight = 1.0,
+            skip_empty_pseudo_batch = False,
+            pseudo_confidence_weighting = False,
+            pseudo_confidence_weight_min = 1.0,
+            pseudo_confidence_full_score = 1.0,
+            pseudo_recognition_confidence_weighting = False,
+            pseudo_recognition_confidence_weight_min = 1.0,
+            pseudo_recognition_confidence_full_score = 1.0,
+            hard_mining_max = 0.0,
 
     ):
         """ Create the criterion.
@@ -522,6 +566,21 @@ class SetAdaptiveO2MCriterionSemi(nn.Module):
         self.o2m_dec_losses = o2m_dec_losses
         self.o2o_dec_losses = o2o_dec_losses
         self.precise_teacher = precise_teacher
+        self.pseudo_no_object_weight = float(pseudo_no_object_weight)
+        self.skip_empty_pseudo_batch = bool(skip_empty_pseudo_batch)
+        self.pseudo_confidence_weighting = bool(pseudo_confidence_weighting)
+        self.pseudo_confidence_weight_min = float(pseudo_confidence_weight_min)
+        self.pseudo_confidence_full_score = float(pseudo_confidence_full_score)
+        self.pseudo_recognition_confidence_weighting = bool(
+            pseudo_recognition_confidence_weighting
+        )
+        self.pseudo_recognition_confidence_weight_min = float(
+            pseudo_recognition_confidence_weight_min
+        )
+        self.pseudo_recognition_confidence_full_score = float(
+            pseudo_recognition_confidence_full_score
+        )
+        self.hard_mining_max = float(hard_mining_max)
 
     def loss_labels(self, outputs, targets, indices, extra_info,target_info=None,log=False):
         """Classification loss (NLL)
@@ -548,8 +607,33 @@ class SetAdaptiveO2MCriterionSemi(nn.Module):
         target_classes_onehot.scatter_(-1, target_classes.unsqueeze(-1), 1)
         target_classes_onehot = target_classes_onehot[..., :-1]
         # src_logits, target_classes_onehot: (bs, nq, n_ctrl_pts, 1)
-        loss_ce = sigmoid_focal_loss(src_logits, target_classes_onehot, num_inst,
-                                     alpha=self.focal_alpha, gamma=self.focal_gamma) * src_logits.shape[1]
+        query_weights = torch.full(
+            src_logits.shape[:2],
+            self.pseudo_no_object_weight,
+            dtype=src_logits.dtype,
+            device=src_logits.device,
+        )
+        if self.skip_empty_pseudo_batch:
+            for batch_index, target in enumerate(targets):
+                if len(target["labels"]) == 0:
+                    query_weights[batch_index] = 0.0
+        query_weights[idx] = _matched_pseudo_confidence_weights(
+            targets,
+            indices,
+            src_logits,
+            enabled=self.pseudo_confidence_weighting,
+            minimum=self.pseudo_confidence_weight_min,
+            threshold=self.det_threshold,
+            full_score=self.pseudo_confidence_full_score,
+        )
+        loss_ce = sigmoid_focal_loss(
+            src_logits,
+            target_classes_onehot,
+            num_inst,
+            alpha=self.focal_alpha,
+            gamma=self.focal_gamma,
+            weights=query_weights,
+        ) * src_logits.shape[1]
         losses = {'loss_ce': loss_ce}
 
         if log:
@@ -582,6 +666,16 @@ class SetAdaptiveO2MCriterionSemi(nn.Module):
         if target_beziers.numel() == 0:
             target_beziers = src_beziers.clone().detach()
         loss_bezier = F.l1_loss(src_beziers, target_beziers, reduction='none')
+        confidence_weights = _matched_pseudo_confidence_weights(
+            targets,
+            indices,
+            loss_bezier,
+            enabled=self.pseudo_confidence_weighting,
+            minimum=self.pseudo_confidence_weight_min,
+            threshold=self.det_threshold,
+            full_score=self.pseudo_confidence_full_score,
+        )
+        loss_bezier = loss_bezier * confidence_weights[:, None, None]
         losses = {}
         losses['loss_bezier'] = loss_bezier.sum() / num_inst
         return losses
@@ -652,6 +746,25 @@ class SetAdaptiveO2MCriterionSemi(nn.Module):
         src_texts = outputs['pred_text_logits'][idx]  # shape: (n, length, voc_size+1)
         target_texts = torch.cat([t['texts'][i] for t, (_, i) in zip(targets, indices)])  # n, length
         ctc_scores = torch.cat([t['ctc_scores'][i] for t, (_, i) in zip(targets, indices)])  # n,
+        confidence_weights = _matched_pseudo_confidence_weights(
+            targets,
+            indices,
+            src_texts,
+            enabled=self.pseudo_confidence_weighting,
+            minimum=self.pseudo_confidence_weight_min,
+            threshold=self.det_threshold,
+            full_score=self.pseudo_confidence_full_score,
+        )
+        recognition_weights = _matched_pseudo_confidence_weights(
+            targets,
+            indices,
+            src_texts,
+            enabled=self.pseudo_recognition_confidence_weighting,
+            minimum=self.pseudo_recognition_confidence_weight_min,
+            threshold=self.rec_threshold,
+            full_score=self.pseudo_recognition_confidence_full_score,
+            score_key='ctc_scores',
+        )
         if self.use_combined_thr:
             det_scores = torch.cat([t['scores'][i] for t, (_, i) in zip(targets, indices)])
             valid_idx = (ctc_scores > self.rec_threshold) & (det_scores > self.rec_threshold)
@@ -669,6 +782,8 @@ class SetAdaptiveO2MCriterionSemi(nn.Module):
 
         src_texts = src_texts[valid_idx]
         target_texts = target_texts[valid_idx]
+        confidence_weights = confidence_weights[valid_idx]
+        recognition_weights = recognition_weights[valid_idx]
 
         src_texts = src_texts.permute(1, 0, 2)
         src_texts = F.log_softmax(src_texts, dim=-1)  # shape: (length, n, voc_size+1)
@@ -692,11 +807,16 @@ class SetAdaptiveO2MCriterionSemi(nn.Module):
             )
             # loss_text = loss_text * cls_scores
             # loss_text = loss_text * (ctc_scores ** beta)  # reliable targets weight
-            loss_text = loss_text / target_lengths
-            weights = torch.ones_like(loss_text)
+            weights = confidence_weights * recognition_weights
+            loss_text = loss_text / target_lengths * weights
             self.adaptive_weight_logger(weights=weights, name='loss_text')
             return {
-                'loss_texts': torch.mean(loss_text)
+                'loss_texts': torch.sum(loss_text) / torch.clamp(
+                    torch.tensor(
+                        loss_text.numel(), dtype=loss_text.dtype, device=loss_text.device
+                    ),
+                    min=1.0,
+                )
             }
 
     def _ctc_decode_recognition(self, rec):
@@ -785,7 +905,29 @@ class SetAdaptiveO2MCriterionSemi(nn.Module):
         idx = self._get_src_permutation_idx(indices)
         src_texts = outputs['pred_text_logits'][idx]  # shape: (n, length, voc_size+1)
         target_texts = torch.cat([t['texts'][i] for t, (_, i) in zip(targets, indices)])  # n, length
+        boundary_valid = self._matched_boundary_validity(
+            targets, indices, target_texts
+        )
+        confidence_weights = _matched_pseudo_confidence_weights(
+            targets,
+            indices,
+            src_texts,
+            enabled=self.pseudo_confidence_weighting,
+            minimum=self.pseudo_confidence_weight_min,
+            threshold=self.det_threshold,
+            full_score=self.pseudo_confidence_full_score,
+        )
         ctc_scores = torch.cat([t['ctc_scores'][i] for t, (_, i) in zip(targets, indices)])  # n,
+        recognition_weights = _matched_pseudo_confidence_weights(
+            targets,
+            indices,
+            src_texts,
+            enabled=self.pseudo_recognition_confidence_weighting,
+            minimum=self.pseudo_recognition_confidence_weight_min,
+            threshold=self.rec_threshold,
+            full_score=self.pseudo_recognition_confidence_full_score,
+            score_key='ctc_scores',
+        )
         if self.use_combined_thr:
             det_scores = torch.cat([t['scores'][i] for t, (_, i) in zip(targets, indices)])
             valid_idx = (ctc_scores > self.rec_threshold) & (det_scores > self.rec_threshold)
@@ -801,6 +943,10 @@ class SetAdaptiveO2MCriterionSemi(nn.Module):
             valid_idx = (ctc_scores > self.rec_threshold)
 
 
+        geometry_valid_idx = valid_idx & boundary_valid
+        valid_rec_geometry = boundary_valid[valid_idx]
+        valid_confidence_weights = confidence_weights[valid_idx]
+        valid_recognition_weights = recognition_weights[valid_idx]
         src_texts = src_texts[valid_idx]
         target_texts = target_texts[valid_idx]
         # student_ctc_scores = student_ctc_scores[valid_idx]
@@ -818,16 +964,29 @@ class SetAdaptiveO2MCriterionSemi(nn.Module):
 
             target_texts = torch.cat([t[:l] for t, l in zip(target_texts, target_lengths)])
             # adaptive weight based on detection consistency
-            if self.rec_adaptive_type == 'polygon_diou':
-                iou_matrix = torch.Tensor(gen_polygon_IOU_mat(outputs, targets, idx, indices,valid_idx))
-                relative_center_offset_weight = gen_relative_distance_mat(outputs, targets, idx, indices,valid_idx)
-                # reliable_weight = torch.clip(iou_matrix.to(relative_center_offset_weight.device)\
-                #                   - relative_center_offset_weight,0) #reliability learning
-                reliable_weight = 1 + iou_matrix.to(relative_center_offset_weight.device) \
-                                             - relative_center_offset_weight
-            elif self.rec_adaptive_type == 'polygon_iou':
-                iou_matrix = torch.Tensor(gen_polygon_IOU_mat(outputs, targets, idx, indices, valid_idx))
-                reliable_weight = 1 + iou_matrix.to(src_texts.device)
+            reliable_weight = torch.ones(
+                src_texts.size(1), dtype=src_texts.dtype, device=src_texts.device
+            )
+            if geometry_valid_idx.any():
+                iou_values = gen_polygon_IOU_mat(
+                    outputs, targets, idx, indices, geometry_valid_idx
+                )
+                if iou_values is not None:
+                    iou_matrix = torch.as_tensor(
+                        iou_values, dtype=src_texts.dtype, device=src_texts.device
+                    )
+                    if self.rec_adaptive_type == 'polygon_diou':
+                        relative_center_offset_weight = gen_relative_distance_mat(
+                            outputs, targets, idx, indices, geometry_valid_idx
+                        ).to(src_texts.device)
+                        geometry_weight = (
+                            1 + iou_matrix - relative_center_offset_weight
+                        )
+                    elif self.rec_adaptive_type == 'polygon_iou':
+                        geometry_weight = 1 + iou_matrix
+                    else:
+                        geometry_weight = torch.ones_like(iou_matrix)
+                    reliable_weight[valid_rec_geometry] = geometry_weight
 
 
             loss_text = F.ctc_loss(
@@ -839,12 +998,18 @@ class SetAdaptiveO2MCriterionSemi(nn.Module):
                 zero_infinity=True,
                 reduction="none"
             )
-            weights = reliable_weight
+            weights = (
+                reliable_weight
+                * valid_confidence_weights
+                * valid_recognition_weights
+            )
 
 
             self.adaptive_weight_logger(weights=weights,name=f'{self.rec_adaptive_type}_weight')
             loss_text = loss_text / target_lengths * weights  # reliability
-            loss_text = torch.sum(loss_text / torch.sum(weights))
+            loss_text = torch.sum(loss_text) / torch.clamp(
+                torch.sum(reliable_weight), min=1e-6
+            )
 
             return {
                 'loss_texts': loss_text
@@ -951,9 +1116,20 @@ class SetAdaptiveO2MCriterionSemi(nn.Module):
         idx = self._get_src_permutation_idx(indices)
         src_ctrl_points = outputs['pred_ctrl_points'][idx]
         target_ctrl_points = torch.cat([t['ctrl_points'][i] for t, (_, i) in zip(targets, indices)], dim=0)
-        loss_ctrl_points = F.l1_loss(src_ctrl_points, target_ctrl_points, reduction='sum')
+        loss_ctrl_points = F.l1_loss(
+            src_ctrl_points, target_ctrl_points, reduction='none'
+        )
+        weights = _matched_pseudo_confidence_weights(
+            targets,
+            indices,
+            loss_ctrl_points,
+            enabled=self.pseudo_confidence_weighting,
+            minimum=self.pseudo_confidence_weight_min,
+            threshold=self.det_threshold,
+            full_score=self.pseudo_confidence_full_score,
+        )
+        loss_ctrl_points = torch.sum(loss_ctrl_points * weights[:, None, None])
         losses = {'loss_ctrl_points': loss_ctrl_points / num_inst}
-        weights = torch.ones_like(src_ctrl_points[:,0,0])
         self.adaptive_weight_logger(weights=weights, name='loss_ctrl_point')
         return losses
 
@@ -1040,6 +1216,19 @@ class SetAdaptiveO2MCriterionSemi(nn.Module):
         else:
             weights = hard_mining_weight
 
+        if self.hard_mining_max > 0:
+            weights = torch.clamp(weights, max=self.hard_mining_max)
+
+        weights = weights * _matched_pseudo_confidence_weights(
+            targets,
+            indices,
+            weights,
+            enabled=self.pseudo_confidence_weighting,
+            minimum=self.pseudo_confidence_weight_min,
+            threshold=self.det_threshold,
+            full_score=self.pseudo_confidence_full_score,
+        )
+
         self.adaptive_weight_logger(weights=weights, name=self.det_adaptive_type)
         weights = weights[:, None, None].repeat(1,loss_ctrl_points.shape[1],loss_ctrl_points.shape[2])
         loss_ctrl_points = torch.sum(weights * loss_ctrl_points)
@@ -1047,21 +1236,33 @@ class SetAdaptiveO2MCriterionSemi(nn.Module):
         return losses
 
     def loss_bd_points(self, outputs, targets, indices, extra_info,target_info=None):
-        num_inst = extra_info['num_inst']
         assert 'pred_bd_points' in outputs
         idx = self._get_src_permutation_idx(indices)
         src_bd_points = outputs['pred_bd_points'][idx]
         target_bd_points = torch.cat([t['bd_points'][i] for t, (_, i) in zip(targets, indices)], dim=0)
-        loss_bd_points = F.l1_loss(src_bd_points, target_bd_points, reduction='sum')
-        losses = {'loss_bd_points': loss_bd_points / num_inst}
+        boundary_valid = self._matched_boundary_validity(targets, indices, target_bd_points)
+        loss_bd_points = F.l1_loss(src_bd_points, target_bd_points, reduction='none')
+        weights = _matched_pseudo_confidence_weights(
+            targets,
+            indices,
+            loss_bd_points,
+            enabled=self.pseudo_confidence_weighting,
+            minimum=self.pseudo_confidence_weight_min,
+            threshold=self.det_threshold,
+            full_score=self.pseudo_confidence_full_score,
+        )
+        loss_bd_points = torch.sum(
+            loss_bd_points * boundary_valid[:, None, None] * weights[:, None, None]
+        )
+        losses = {'loss_bd_points': loss_bd_points / extra_info['num_inst']}
         return losses
 
     def loss_bd_points_adaptive_crc(self, outputs, targets, indices, extra_info, target_info=None):
-        num_inst = extra_info['num_inst']
         assert 'pred_bd_points' in outputs
         idx = self._get_src_permutation_idx(indices)
         src_bd_points = outputs['pred_bd_points'][idx]
         target_bd_points = torch.cat([t['bd_points'][i] for t, (_, i) in zip(targets, indices)], dim=0)
+        boundary_valid = self._matched_boundary_validity(targets, indices, target_bd_points)
         # ctc_scores = torch.cat([t['ctc_scores'][i] for t, (_, i) in zip(targets, indices)])
 
         loss_bd_points = F.l1_loss(src_bd_points, target_bd_points, reduction='none')
@@ -1139,10 +1340,24 @@ class SetAdaptiveO2MCriterionSemi(nn.Module):
         else:
             weights = hard_mining_weight
 
-        self.adaptive_weight_logger(weights=weights, name=self.det_adaptive_type)
+        if self.hard_mining_max > 0:
+            weights = torch.clamp(weights, max=self.hard_mining_max)
+
+        weights = weights * _matched_pseudo_confidence_weights(
+            targets,
+            indices,
+            weights,
+            enabled=self.pseudo_confidence_weighting,
+            minimum=self.pseudo_confidence_weight_min,
+            threshold=self.det_threshold,
+            full_score=self.pseudo_confidence_full_score,
+        )
+
+        self.adaptive_weight_logger(weights=weights[boundary_valid], name=self.det_adaptive_type)
+        weights = weights * boundary_valid
         weights = weights[:, None, None].repeat(1, loss_bd_points.shape[1], loss_bd_points.shape[2])
         loss_bd_points = torch.sum(weights * loss_bd_points)
-        losses = {'loss_bd_points': loss_bd_points / num_inst}
+        losses = {'loss_bd_points': loss_bd_points / extra_info['num_inst']}
         return losses
 
 
@@ -1204,6 +1419,31 @@ class SetAdaptiveO2MCriterionSemi(nn.Module):
             torch.distributed.all_reduce(num_inst)
         num_inst = torch.clamp(num_inst / get_world_size(), min=1).item()
         return num_inst
+
+    @staticmethod
+    def _matched_boundary_validity(targets, indices, reference):
+        """Return the validity flag for each matched boundary target.
+
+        Supervised targets do not carry ``bd_valid`` and therefore remain fully
+        supervised. Pseudo targets may mark only their boundary regression as
+        unusable while retaining class, text, and center-line supervision.
+        """
+        masks = []
+        for target, (_, target_indices) in zip(targets, indices):
+            if 'bd_valid' in target:
+                masks.append(target['bd_valid'][target_indices].to(dtype=torch.bool))
+            else:
+                masks.append(torch.ones_like(target_indices, dtype=torch.bool, device=reference.device))
+        if not masks:
+            return torch.empty(0, dtype=torch.bool, device=reference.device)
+        return torch.cat(masks).to(device=reference.device)
+
+    @staticmethod
+    def _valid_boundary_count(boundary_valid):
+        count = boundary_valid.sum().to(dtype=torch.float32)
+        if is_dist_avail_and_initialized():
+            torch.distributed.all_reduce(count)
+        return torch.clamp(count / get_world_size(), min=1)
 
     def get_loss_multi_task(self, loss, outputs, targets,indices, extra_info,target_info, **kwargs):
         loss_map = {
